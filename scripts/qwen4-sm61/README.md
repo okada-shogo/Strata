@@ -1,0 +1,60 @@
+# Qwen4-35B-A3B GGUF on sm_61 (GTX 1080) — working configuration
+
+Measured 2026-12-13 on the GTX 1080 testbench (8 GiB, Pascal sm_61), engine 0.1.78 built from
+this branch, UD-IQ1_S GGUF, native IQ pack.
+
+| stage | result |
+|---|---|
+| prefill 766 tokens | **362.1 tok/s** (chunk 2048, CPU share default) |
+| decode (16 tok) | **40.8 tok/s** |
+| reference: llama.cpp same card | 576 tok/s prefill @513, 998 @2045, 14.2 decode |
+| expert cache | 8380 resident / 2353 streamed, 0.04 PCIe experts per layer |
+
+Sweep (766-token prompt):
+
+| arm | chunk | CPU share | prefill | decode |
+|---|---|---|---|---|
+| baseline | 512 | default | 276.5 | 41.0 |
+| A | 512 | off | 245.9 | 40.5 |
+| B | 2048 | off | 337.6 | 41.1 |
+| **C** | **2048** | **default** | **362.1** | **40.8** |
+| D | 4096 | default | 361.6 | 40.7 |
+
+## Build
+
+```sh
+cmake -S engine -B build-sm61g -DCMAKE_BUILD_TYPE=Release \
+  -DSTRATA_ENABLE_CUDA=ON -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_BUILD_TESTS=OFF \
+  -DSTRATA_EXPERIMENTAL_SM60=ON -DCMAKE_CUDA_ARCHITECTURES=61 -DSTRATA_GEOMETRY=q4_lite \
+  -DCMAKE_CXX_COMPILER=/usr/bin/g++-13 -DCMAKE_CUDA_HOST_COMPILER=/usr/bin/g++-13
+cmake --build build-sm61g --target strata -j4
+```
+
+`g++-13` is required: GCC 15 + nvcc 12.4 compiles but fails at link (`__cxa_call_terminate`).
+
+## Convert (UD-IQ1_S example)
+
+```sh
+python terminal/tools/qwen4_split_gguf.py --gguf <shard1> --out trunk40.gguf
+python terminal/tools/iq_pack.py --gguf trunk40.gguf --out pack --compat-bf16
+python terminal/tools/make_profile.py --no-base --n-layer 40 --n-expert 256 --out expert-profile.bin
+```
+
+`shard2` holds the PLE table (`per_layer_token_embd.weight`, IQ4_NL, 10.73 GiB) and is passed with
+`--ple-gguf`, never packed.
+
+## Run
+
+```sh
+./run.sh   # see run.sh; needs --spec 2, --expert-profile and --prefill or the native pack is refused
+```
+
+## Known gaps to the 1000/50 target
+
+- **Prefill**: IQ1_S is not covered by the fused MoE prefill kernels
+  (`include/strata/prefill/moe_fused_iq.hpp`: gate/up IQ2_XXS..IQ4_XS, down Q2_0/IQ4_NL, "but the
+  IQ1_M ones"), so prefill runs the dequantise-to-fp16 GEMM path. Adding IQ1_S to the fused tile is
+  the lever; no flag enables it today (`STRATA_PF_FUSED=1` has nothing to select).
+- **Decode**: 41 tok/s with 8380/10240 experts resident. A standalone, oracle-checked IQ1_S GEMV
+  measured 67.5 GB/s on this card, with grid-in-shared-memory staging worth 6x over `__constant__`
+  on the lookup that bounds it.

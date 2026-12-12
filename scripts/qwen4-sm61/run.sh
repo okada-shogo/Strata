@@ -1,0 +1,21 @@
+#!/bin/bash
+# Qwen4-35B-A3B IQ1_S on the GTX 1080 (sm_61): engine + native IQ pack.
+# See README.md in this directory for the build and conversion steps.
+set -u
+B=${B:-$HOME/strata-src/build-sm61g/strata}
+PACK=${PACK:-$HOME/pack-iq1s}
+TRUNK=${TRUNK:-$HOME/qwen4-iq1s-trunk40.gguf}
+PLE=${PLE:-$HOME/bench/models/qwen4-iq1s/Qwen4-35B-A3B-UD-IQ1_S-00002-of-00002.gguf}
+PROFILE=${PROFILE:-$HOME/expert-profile.bin}
+TOKENS=${TOKENS:-$HOME/bench/ab-gdn/ids767.txt}
+
+cd "$HOME"
+export CUDA_DEVICE_ORDER=PCI_BUS_ID STRATA_NO_ARENA_THP=1
+
+# A native (IQ) pack is refused unless --native, --spec >= 2, --expert-profile and --prefill are given.
+exec "$B" --pack "$PACK" \
+  --native "$TRUNK" --native-dense-gguf "$TRUNK" --ple-gguf "$PLE" \
+  --expert-profile "$PROFILE" --spec "${SPEC:-2}" --expert-cache auto \
+  --prefill "${CHUNK:-2048}" --max-context "${CTX:-4096}" --kv fp16 \
+  --vram-reserve-mib 512 \
+  --tokens-file "$TOKENS" --max-new "${N:-64}" "$@"
