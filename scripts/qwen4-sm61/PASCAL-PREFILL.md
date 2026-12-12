@@ -102,3 +102,26 @@ So on sm_61 the GDN stage is the per-token path regardless, and the fast chunk s
 blocked - it is not entered at all. Making GDN fast means porting the q4lite fork's single-warp split recurrence
 (engine/src/q4lite/q4_gdn.cu:707: 512 CTAs of 32 threads, state in registers, one launch over all tokens) into
 this engine's prefill, which is a separate kernel project from the shared-memory tweak.
+
+## Feasibility bound for ~1000 tok/s (measured stages)
+
+Timeline 4354 ms for 2300 tokens = 528 tok/s. To reach 1000 tok/s the run must fit in 2300 ms, i.e. **2054 ms
+must go**. The measured blocks: experts 1944 ms (45%), dense 2050 ms (47%), other 360 ms.
+
+| hypothetical | prefill |
+|---|---|
+| experts perfect (1944 -> 700) | 740 tok/s |
+| GDN free (712 -> 0) | 632 tok/s |
+| GDN ported 712 -> 300 | ~600 tok/s |
+| **entire dense half free (2050 -> 0)** | **998 tok/s** |
+
+So 1000 tok/s needs the whole dense half to be essentially free. No single kernel - GDN, QSA, hyper-connections or
+the expert tile - reaches it; each is 10-25% of the timeline.
+
+The hardware is not the limit: llama.cpp does **998 tok/s** on this same GTX 1080 with this same Qwen4 UD-IQ1_S,
+and 14.2 tok/s decode. Strata's decode is 5x better (73.5) and its prefill is 2x worse (528). The prefill gap is
+this engine's dense prompt implementation (GDN per-token fallback, QSA projections, hyper-connection reads), not
+Pascal's arithmetic throughput.
+
+=> Reaching ~1000 prefill means rewriting the dense prompt path to llama.cpp-class efficiency, not porting one
+kernel. That is the decision on the table; the per-block ports each buy 5-10%.
