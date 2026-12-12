@@ -11,11 +11,13 @@ TOKENS=${TOKENS:-$HOME/bench/ab-gdn/ids767.txt}
 
 cd "$HOME"
 export CUDA_DEVICE_ORDER=PCI_BUS_ID STRATA_NO_ARENA_THP=1
+# The grouped quantized expert kernels: on sm_61 they beat the dequantise-to-fp16 path for wide groups.
+export STRATA_PF_FEWROWS=1
 
 # A native (IQ) pack is refused unless --native, --spec >= 2, --expert-profile and --prefill are given.
 exec "$B" --pack "$PACK" \
   --native "$TRUNK" --native-dense-gguf "$TRUNK" --ple-gguf "$PLE" \
   --expert-profile "$PROFILE" --spec "${SPEC:-2}" --expert-cache auto \
-  --prefill "${CHUNK:-2048}" --max-context "${CTX:-4096}" --kv fp16 \
+  --prefill "${CHUNK:-8192}" --max-context "${CTX:-8192}" --kv fp16 \
   --vram-reserve-mib 512 \
   --tokens-file "$TOKENS" --max-new "${N:-64}" "$@"

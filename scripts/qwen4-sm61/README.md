@@ -5,8 +5,9 @@ this branch, UD-IQ1_S GGUF, native IQ pack.
 
 | stage | result |
 |---|---|
-| prefill 766 tokens | **362.1 tok/s** (chunk 2048, CPU share default) |
-| decode (16 tok) | **40.8 tok/s** |
+| prefill 766 tokens | **604.8 tok/s** (chunk 2048, kFewRows 256) |
+| prefill 2300 tokens | **670.2 tok/s** (chunk 8192) |
+| decode (64 tok) | **80.0 tok/s** |
 | reference: llama.cpp same card | 576 tok/s prefill @513, 998 @2045, 14.2 decode |
 | expert cache | 8380 resident / 2353 streamed, 0.04 PCIe experts per layer |
 
@@ -48,6 +49,18 @@ python terminal/tools/make_profile.py --no-base --n-layer 40 --n-expert 256 --ou
 ```sh
 ./run.sh   # see run.sh; needs --spec 2, --expert-profile and --prefill or the native pack is refused
 ```
+
+Run with `STRATA_PF_FEWROWS=1` and a raised `kFewRows` (this branch: 256).  The grouped quantized expert
+kernels beat the per-expert dequantise-to-fp16 path as soon as an expert sees more than a handful of rows:
+
+| kFewRows | prefill (2300 tok) | decode |
+|---|---|---|
+| default 12, switch off | 481 | 39 |
+| 12, switch on | 506 | — |
+| 32 | 519 | 73.7 |
+| 64 | 609 | 79.9 |
+| 128 | 654 | 80.2 |
+| **256** | **670** | **80.0** |
 
 ## Known gaps to the 1000/50 target
 

@@ -15,8 +15,13 @@
 
 namespace strata::prefill {
 
-/// An expert with 1..kFewRows rows takes the quantized kernels.  Screened at 6, 12, 16, 24 and 32 on the P100: 12 was best.
-constexpr int kFewRows = 12;
+/// An expert with 1..kFewRows rows takes the quantized kernels.  Screened at 6, 12, 16, 24 and 32 on the P100: 12
+/// was best for its batches.  On a GTX 1080 (sm_61) with Qwen4 UD-IQ1_S, the grouped kernels beat the per-expert
+/// dequantise-to-fp16 path for far wider groups: 2300-token chunks put ~72 rows on an expert, and raising the gate
+/// 12 -> 32 -> 64 -> 128 -> 256 moved prefill 488 -> 519 -> 609 -> 654 -> 670 tok/s and decode 51 -> 74 -> 80 tok/s
+/// (scripts/qwen4-sm61/README.md has the table).  256 keeps every expert of that prompt grouped; the cost is scratch
+/// sized for kFewRows rows per expert.
+constexpr int kFewRows = 256;
 /// One-expert plan record (the grouped kernels' arguments, written by a one-block kernel so no host buffer is involved):
 /// {u64 blob, i32 start[2] = {0, ne}, i32 n_groups = 1, i32 pad, i32 dst[ne] = o0 + i}.
 constexpr size_t kFewRowsRecBytes = 24 + 4 * (size_t) kFewRows;
