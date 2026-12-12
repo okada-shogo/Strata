@@ -54,3 +54,35 @@ cd ~ && TOKENS=/home/shogo/ids2301.txt N=64 CHUNK=8192 CTX=8192 ./run-qwen4.sh
 ```
 
 Always read the `output :` line: rows that report 609+ produced all-zero tokens.
+
+## Stage breakdown (STRATA_PREFILL_TIMING=1, 2300 tokens, chunk 8192)
+
+GPU timeline 4354 ms, wall 4354 ms, host staging 19 ms:
+
+| stage | ms | % | class |
+|---|---|---|---|
+| gemm gate/up | 1037 | 23.8 | expert |
+| gdn | 712 | 16.4 | dense |
+| dequant | 470 | 10.8 | expert weights to fp16 |
+| gemm down | 437 | 10.0 | expert |
+| hc reads (down+silu/up/inject/mix) | 454 | 10.4 | dense |
+| qsa attn | 317 | 7.3 | dense |
+| qsa proj | 249 | 5.7 | dense |
+| gdn out proj + recurrence + conv | 302 | 6.9 | dense |
+| router + shared | 122 | 2.8 | dense |
+| hc write, gather, combine, ple, ... | ~150 | 3.4 | mixed |
+
+Expert work = gemm gate/up + down + dequant = **1944 ms (45%)**. Dense/attention = gdn, qsa, hc,
+router = **~2050 ms (47%)**.
+
+## Consequence for the target
+
+- A perfect expert path (tile at 1.97x plus no dequant) removes ~1000 ms: 4354 -> ~3350 ms -> **~690 tok/s**.
+- Reaching 1000 tok/s needs 2300 tokens in ~2300 ms, i.e. **~2 s off a 4.35 s timeline**: the dense half
+  must come down too (gdn 712, hc 454, qsa 566, out proj 186).
+- llama.cpp reaches 998 tok/s on this card with the same model, so the ceiling exists - it does it with a
+  fully tuned prompt kernel set, not with this engine's GDN/QSA/hyper-connection prompt path.
+
+So the remaining 2x is two ports, not one: a Pascal expert tile (45% of the timeline) **and** a Pascal
+dense/attention prompt path (47%). That is why the per-expert tile measured +0-5.6%: 45% of 4354 ms is
+1944 ms, and the tile saved at most ~5% of the whole, i.e. ~200 ms of it.
