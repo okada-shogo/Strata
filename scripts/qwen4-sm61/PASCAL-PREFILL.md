@@ -160,3 +160,25 @@ dp4a MMQ, and this engine's dense prompt path is dequantise-to-fp16 + cuBLAS on 
 Reaching ~1000 prefill means backporting MMQ (or an equivalent dp4a grouped GEMM) into the current tree: merge two
 diverged lines of history, rewire `moe_mmq.hpp`'s plan, and disable the `no_mmq_symbols` CI test on that branch. It is
 a port of llama.cpp's prompt kernel set, not a tuning exercise - and it is the only route the measurements support.
+
+## MMQ backport attempt: it is a ggml version merge, not a file copy (tested)
+
+Sources are recoverable: at v0.2.15 the MMQ stack is header-only templates
+(`third_party/strata-ggml/ggml/src/ggml-cuda-tq/{mmq.cuh,mmq-load-tiles.cuh,mmq-vec-dot.cuh,mmq-config-pascal-dp4a.cuh}`,
+18 files, 772 KB) plus a 615-line launcher `src/prefill/moe_mmq.cu` and `moe_mmq_tab.{cuh,hpp}`. That launcher has
+zero dp4a/Pascal code of its own - it drives llama.cpp's templates.
+
+Copied into the current tree and built for sm_61 (`-DSTRATA_ENABLE_CUDA=ON -DSTRATA_EXPERIMENTAL_SM60=ON
+-DCMAKE_CUDA_ARCHITECTURES=61 -DSTRATA_GEOMETRY=q4_lite`, g++-13), the errors walk straight into a ggml version gap:
+
+```
+1) moe_mmq.cu:6: fatal error: common.cuh: No such file or directory
+   -> common.cuh lives only in v0.2.15's ggml-cuda/ (the current tree deleted that backend)
+2) (with -I v0.2.15/ggml-cuda) common.cuh:3: fatal error: ggml.h: No such file or directory
+   -> the 0.2.15 ggml headers, from a different ggml (current tree vendors ggml 0.24.0)
+```
+
+So the port needs the whole 0.2.15 ggml CUDA backend (`common.cuh`, `ggml.h`, and the host symbols `ggml_cuda_host.cu`
+supplied) vendored beside ggml 0.24.0 and reconciled with it. That is a version merge of two ggml trees plus the
+`moe_mmq.hpp` contract drift (+229 lines since v0.2.15), not a copy of 18 headers. Nothing was committed from this
+attempt; `build-sm61g` (the working engine) is untouched and `build-mmq` is the failed experiment.
