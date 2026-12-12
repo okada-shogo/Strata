@@ -182,3 +182,17 @@ So the port needs the whole 0.2.15 ggml CUDA backend (`common.cuh`, `ggml.h`, an
 supplied) vendored beside ggml 0.24.0 and reconciled with it. That is a version merge of two ggml trees plus the
 `moe_mmq.hpp` contract drift (+229 lines since v0.2.15), not a copy of 18 headers. Nothing was committed from this
 attempt; `build-sm61g` (the working engine) is untouched and `build-mmq` is the failed experiment.
+
+### The include chain, step by step (four iterations, each reveals the next removal)
+
+```
+1) moe_mmq.cu:6  common.cuh            -> only in v0.2.15's ggml-cuda/ (backend deleted from this tree)
+2) common.cuh:3  ggml.h                -> v0.2.15's ggml; this tree vendors ggml 0.24.0
+3) common.cuh:4  ggml-impl.h           -> same, added v0.2.15/ggml/src to the include path
+4) moe_mmq.cu:13 strata/prefill/moe_iq4_w4a8.hpp -> a header the CURRENT tree removed from the contract
+```
+
+Step 4 is the decisive one: after supplying both old ggml trees, the launcher asks for an engine header that this tree
+no longer has. v0.2.15's MMQ is written against v0.2.15's engine *and* v0.2.15's ggml; the current tree moved both.
+Completing it means merging the two engine contracts (+229 lines on moe_mmq.hpp) and two ggml trees, then making the
+result build for sm_61 where the MMQ templates' Pascal configs have never been compiled in this project.
