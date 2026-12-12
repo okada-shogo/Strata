@@ -86,3 +86,19 @@ router = **~2050 ms (47%)**.
 So the remaining 2x is two ports, not one: a Pascal expert tile (45% of the timeline) **and** a Pascal
 dense/attention prompt path (47%). That is why the per-expert tile measured +0-5.6%: 45% of 4354 ms is
 1944 ms, and the tile saved at most ~5% of the whole, i.e. ~200 ms of it.
+
+## GDN on Pascal: the chunked scan never runs (tested)
+
+`gdn_chunk.cu` stages its KKT tile as `2 * CH * (S + 1) * 4` bytes = 66,048 B at CH=64, past Pascal's 48 KiB
+per-block opt-in; the q4lite fork's comment records the same refusal ("gdn_chunk kkt: invalid argument").
+Halving to `CH = 32` (33,024 B, fits) changes nothing measurable:
+
+```
+CH=64: prefill 519-535 tok/s, gdn 712 ms (16.4%)
+CH=32: prefill 514.7 tok/s, gdn 712 ms (16.4%)   <- identical, build ok
+```
+
+So on sm_61 the GDN stage is the per-token path regardless, and the fast chunk scan is not merely shared-memory
+blocked - it is not entered at all. Making GDN fast means porting the q4lite fork's single-warp split recurrence
+(engine/src/q4lite/q4_gdn.cu:707: 512 CTAs of 32 threads, state in registers, one launch over all tokens) into
+this engine's prefill, which is a separate kernel project from the shared-memory tweak.
