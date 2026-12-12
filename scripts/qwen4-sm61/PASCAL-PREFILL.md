@@ -143,3 +143,20 @@ The dense half is dominated by GEMM projections: gdn 712 + qsa proj 249 + gdn ou
 plus attention 317, hyper-connection reads/writes 563, router 122. Closing the 2x therefore means a faster dense
 **GEMM** path (this build has no MMQ: `mmq_absent.cpp`; dense weights are dequantised to fp16 and handed to cuBLAS),
 not a GDN kernel.
+
+## The root cause: MMQ and Pascal never coexisted in this project
+
+| tree | llama.cpp MMQ | sm_60/61 support | q4lite engine |
+|---|---|---|---|
+| **v0.2.15** (last with MMQ) | yes - 115 mmq-named files | **no** (0 hits for sm60/compute_61) | **no** |
+| **v0.2.16** onward | deleted; CI test `check_no_mmq.py` enforces its absence | yes | yes |
+| current `qwen4-gguf` | 15 mmq-named files, all stubs (`mmq_absent.cpp`) | yes | yes |
+
+MMQ left in 0.2.16 ("llama.cpp's MMQ left the tree in 0.2.16", `engine/cmake/backends/cuda.cmake:99`); Pascal
+support (`STRATA_EXPERIMENTAL_SM60`, q4lite) arrived later. So **no release, tag or binary ever had both**, which is
+exactly why llama.cpp does 998 tok/s prefill on this card while this engine does 528: llama.cpp runs dense GEMMs on
+dp4a MMQ, and this engine's dense prompt path is dequantise-to-fp16 + cuBLAS on Pascal.
+
+Reaching ~1000 prefill means backporting MMQ (or an equivalent dp4a grouped GEMM) into the current tree: merge two
+diverged lines of history, rewire `moe_mmq.hpp`'s plan, and disable the `no_mmq_symbols` CI test on that branch. It is
+a port of llama.cpp's prompt kernel set, not a tuning exercise - and it is the only route the measurements support.
