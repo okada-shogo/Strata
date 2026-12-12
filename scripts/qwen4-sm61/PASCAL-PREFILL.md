@@ -125,3 +125,21 @@ Pascal's arithmetic throughput.
 
 => Reaching ~1000 prefill means rewriting the dense prompt path to llama.cpp-class efficiency, not porting one
 kernel. That is the decision on the table; the per-block ports each buy 5-10%.
+
+## Correction: the "gdn" 712 ms is projections, not the recurrence
+
+`prefill.cpp` marks the stage names itself:
+
+```
+pt.mark(kPfGdn, cs);        // QKV + gate projections
+pt.mark(kPfGdnConv, cs);    // "gdn" is the projections in; the rest on their own lines
+```
+
+so the timeline's `gdn 712` = **dense projections**, and the recurrence is the separate `gdn recurrence 95 ms`.
+Porting q4lite's split recurrence (`q4_gdn.cu:707`, one launch over all tokens, state in registers) can only
+replace the 95 ms block: at best ~48 ms of 4354 ms = **1.1%**, not 16%.
+
+The dense half is dominated by GEMM projections: gdn 712 + qsa proj 249 + gdn out proj 186 = **1147 ms (26%)**,
+plus attention 317, hyper-connection reads/writes 563, router 122. Closing the 2x therefore means a faster dense
+**GEMM** path (this build has no MMQ: `mmq_absent.cpp`; dense weights are dequantised to fp16 and handed to cuBLAS),
+not a GDN kernel.
