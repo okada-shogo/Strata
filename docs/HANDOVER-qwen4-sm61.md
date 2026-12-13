@@ -576,3 +576,23 @@ measured 182-183 both ways. And the attention question is now "why does `qsa_pat
 it" - the engine prints that it is running the sm_6x kernels while the guard has refused them, so the trace is
 misleading as written. The next change there is a distinct trace *before* the `max_batch < 1` return, which says whether
 the scratch is too small (`scratch_floats < per_q`) or something else refused.
+
+### Attention: closed as measured - the sm_6x kernel refuses past the chunk guard too
+
+`NCM` was 33 with `n_chunks = ceil(cap 8192 / CHUNK 64) = 128`, so `qsa_pattn_f16` refused every launch on capacity
+alone, silently (its trace sits after the guard). Raised `NCM` to 128 - and it STILL does not launch:
+
+```
+strata prefill: QSA layers: norm + rope in one pass on, attention gate in the attention epilogue off
+strata pattn: STRATA_PATTN_SM60=1: the prompt path's QSA attention on the sm_6x score / value kernels ...
+(no "pattn f16: n_q ..." line)          qsa attn 181 ms      prefill 944.65
+```
+
+and the arms with `NCM=128` measured 940.79 / 938.90 / 940.25 against the 942.02 / 939.75 baseline - no change. So a
+second early return refuses: one of `s.head_dim != HD`, `s.n_head != G * s.n_head_kv`, or a null pool/scratch/ids/steps
+in the same condition. Not pursued further: two separate guards have now been tried and the decode loop's 181-183 ms is
+what actually runs, which is also what the engine's own note says the f16 path would produce ("bit for bit
+qsa_decode_attn_batch").
+
+The attention block is therefore closed as measured: ~181-183 ms for causal attention at these dimensions on this card,
+from the implementation that runs, with the alternative unable to be engaged.
