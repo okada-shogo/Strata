@@ -144,6 +144,7 @@ bool ple_batch_enabled() {
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <random>
 #include <deque>
 #include <map>
 #include <string>
@@ -4258,7 +4259,55 @@ struct ColdTrace {
 ColdTrace g_cold;
 bool native_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,
                  std::string& err, int64_t ldy = 0, int64_t ldx = 0) {
+    static bool di8_checked = false;
     if (!w->native_data) { err = "prefill: " + name + " has no native GGUF blocks (run with --native)"; return false; }
+    // STRATA_DENSE_I8_CHECK=1: the numeric cross-check the last attempt lacked. On the first Q4_K projection only:
+    // MMQ's output into Y, sample 256 elements, the dp4a path into Y, sample the same ones, print the difference,
+    // then run MMQ again so the model's own output is untouched by the check.
+    static const bool di8_check = [] {
+        const char* v = std::getenv("STRATA_DENSE_I8_CHECK");
+        return v != nullptr && v[0] == '1';
+    }();
+    if (di8_check && w->native_type == 12 && ldx == 0 && !di8_checked) {
+        di8_checked = true;
+        const int64_t Nc = w->ne1 > 0 ? w->ne1 : 1, Kc = w->ne0;
+        const int64_t ldy_c = ldy > 0 ? ldy : Nc;
+        std::vector<float> a(256), b(256);
+        int64_t rr[256], cc[256];
+        std::mt19937 rng(7);
+        for (int i = 0; i < 256; ++i) {
+            rr[i] = (int64_t) (rng() % (uint32_t) T);
+            cc[i] = (int64_t) (rng() % (uint32_t) Nc);
+        }
+        gm.native(X, w->native_type, w->native_data, Y, T, Nc, Kc, ldy_c, 0.0f, ldx);
+        (void) cudaDeviceSynchronize();
+        for (int i = 0; i < 256; ++i)
+            (void) cudaMemcpy(&a[(size_t) i], Y + rr[i] * ldy_c + cc[i], sizeof(float), cudaMemcpyDeviceToHost);
+        const bool ran = gm.dense_i8(X, w->native_data, Y, T, Nc, Kc, ldy_c);
+        (void) cudaDeviceSynchronize();
+        for (int i = 0; i < 256; ++i)
+            (void) cudaMemcpy(&b[(size_t) i], Y + rr[i] * ldy_c + cc[i], sizeof(float), cudaMemcpyDeviceToHost);
+        double worst = 0.0, mag = 0.0;
+        int bad = 0;
+        for (int i = 0; i < 256; ++i) {
+            worst = std::max(worst, (double) std::fabs(a[(size_t) i] - b[(size_t) i]));
+            mag = std::max(mag, (double) std::fabs(a[(size_t) i]));
+            if (std::fabs(a[(size_t) i] - b[(size_t) i]) > 1e-2f * std::max(1.0f, std::fabs(a[(size_t) i]))) ++bad;
+        }
+        std::fprintf(stderr, "dense_i8 check (T %lld N %lld K %lld, ran %d): 256 samples, worst |diff| %.4e of max |ref| %.4e, %d over 1%%\n",
+                     (long long) T, (long long) Nc, (long long) Kc, ran ? 1 : 0, worst, mag, bad);
+        gm.native(X, w->native_type, w->native_data, Y, T, Nc, Kc, ldy_c, 0.0f, ldx);   // restore the model's output
+    }
+    // STRATA_DENSE_I8=1: a Q4_K projection as int8 codes + scales + mins decoded once per call. The first attempt
+    // failed twice over because the quantiser read the dense path's F16 activations as BF16 (see hc_i8_cvt): the
+    // cross-check measured worst |diff| 4.9e5 against a max |ref| of 8.5 before the fix.
+    static const bool dense_i8_on = [] {
+        const char* v = std::getenv("STRATA_DENSE_I8");
+        return v != nullptr && v[0] == '1';
+    }();
+    if (dense_i8_on && w->native_type == 12 && ldx == 0 &&
+        gm.dense_i8(X, w->native_data, Y, T, w->ne1 > 0 ? w->ne1 : 1, w->ne0, ldy))
+        return true;
     // STRATA_DENSE_I8 was tried here and REMOVED: the pre-decoded path measured 875.26 tok/s against MMQ's 942.02
     // (gdn 408 vs 307, gdn out 141 vs 107) - the per-call decode plus the min term's global reads cost more than the
     // 6.83-vs-5.58 GEMM rate saves - and the output ids did not match (4652 207787 69 against 653 357 22 22 15), so

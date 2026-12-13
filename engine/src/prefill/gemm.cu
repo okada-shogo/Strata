@@ -1150,9 +1150,18 @@ __global__ void __launch_bounds__(256) hc_down_kernel(const uint16_t* __restrict
 // 7.38 TMAC/s on the down shape (256 x 8192) and 6.19 on the up shape (8192 x 256).
 __device__ __forceinline__ float hc_i8_bf16(const uint16_t h) { return __uint_as_float((uint32_t) h << 16); }
 
+// The hyper-connection activations are BF16 and the dense path's are F16 (Gemm::native feeds mmq::f16_to_f32, which
+// uses __half2float). Reading F16 bits as BF16 produces garbage - which is what the first dense_i8 attempt did: wrong
+// ids and a slower run (denormals/NaNs in the operand path). A template, for the reason learned on WithMin below.
+template <bool F16>
+__device__ __forceinline__ float hc_i8_cvt(const uint16_t h) {
+    return F16 ? __half2float(__ushort_as_half(h)) : hc_i8_bf16(h);
+}
+
 // 4 threads a 32-value block, each loading 16 bytes (8 bf16) with one int4: the first version gave a whole warp to one
 // block with 32 scalar 2-byte loads and moved ~2.7 GB/s, which made the quantiser ~69 ms of the down projection's
 // 121 ms - more than the GEMM it feeds.
+template <bool F16>
 __global__ void __launch_bounds__(256) hc_i8_quant_kernel(const uint16_t* __restrict__ X,
                                                           const uint16_t* __restrict__ X_lo, int64_t ldx,
                                                           int8_t* __restrict__ Xq, float* __restrict__ Sx,
@@ -1176,7 +1185,7 @@ __global__ void __launch_bounds__(256) hc_i8_quant_kernel(const uint16_t* __rest
     float v[8], m = 0.0f;
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
-        v[i] = hc_i8_bf16(hp[i]) + (X_lo != nullptr ? hc_i8_bf16(lp[i]) : 0.0f);
+        v[i] = hc_i8_cvt<F16>(hp[i]) + (X_lo != nullptr ? hc_i8_cvt<F16>(lp[i]) : 0.0f);
         m = fmaxf(m, fabsf(v[i]));
     }
     m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 1));     // the other three threads of this 32-value block
@@ -1329,7 +1338,7 @@ bool Gemm::hc_i8(const uint16_t* X, const uint16_t* X_lo, int64_t ldx, const voi
         cap_s = need_s > cap_s ? need_s : cap_s;
     }
     const dim3 qgrid((unsigned) ((K / 32 + 63) / 64), (unsigned) T);
-    hc_i8_quant_kernel<<<qgrid, 256, 0, (cudaStream_t) stream_>>>(X, X_lo, ldx > 0 ? ldx : K, xq, xs, nullptr, T, K);
+    hc_i8_quant_kernel<false><<<qgrid, 256, 0, (cudaStream_t) stream_>>>(X, X_lo, ldx > 0 ? ldx : K, xq, xs, nullptr, T, K);
     if (cudaGetLastError() != cudaSuccess) { (void) cudaGetLastError(); return false; }
     const dim3 grid((unsigned) ((N + HI_BN - 1) / HI_BN), (unsigned) ((T + HI_BM - 1) / HI_BM));
     if (Wmn != nullptr)
@@ -1411,7 +1420,7 @@ bool Gemm::dense_i8(const uint16_t* X, const void* Wq4k, float* Y, int64_t T, in
                                                                  (int8_t*) wq, wsc, wmn, (int) N, (int) K);
     if (cudaGetLastError() != cudaSuccess) { (void) cudaGetLastError(); return false; }
     const dim3 qgrid((unsigned) ((ns + 63) / 64), (unsigned) T);
-    hc_i8_quant_kernel<<<qgrid, 256, 0, (cudaStream_t) stream_>>>(X, nullptr, K, (int8_t*) xq8, xsc, xsum, T, K);
+    hc_i8_quant_kernel<true><<<qgrid, 256, 0, (cudaStream_t) stream_>>>(X, nullptr, K, (int8_t*) xq8, xsc, xsum, T, K);
     if (cudaGetLastError() != cudaSuccess) { (void) cudaGetLastError(); return false; }
     const dim3 g((unsigned) ((N + HI_BN - 1) / HI_BN), (unsigned) ((T + HI_BM - 1) / HI_BM));
     hc_i8_gemm_kernel<true><<<g, HI_NT, 0, (cudaStream_t) stream_>>>((const int8_t*) xq8, xsc, (const int8_t*) wq, wsc,

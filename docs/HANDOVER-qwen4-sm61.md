@@ -625,3 +625,26 @@ int8 code can flip: no gain is worth a numerics change on a path whose ids are t
 
 The ~48 ms is the memory: two bf16 reads (hi and lo) plus an int8 write and a scale a block, 80 calls a prompt, against
 a ~25 ms traffic floor at 300 GB/s. Near the bound; no further tiling proposed.
+
+### Why the first dense_i8 attempt failed: the dense activations are F16, the hyper-connection ones BF16
+
+`Gemm::native` feeds its activations through `f16_to_f32` (`gemm.cu:987`, `__half2float`), while `bf16_proj` passes
+`m.xn16`, which is BF16. The `hc_i8` quantiser was written for BF16 (a bit shift) and the first `dense_i8` reused it, so
+the dense run computed on **f16 bits reinterpreted as bf16** - one cause for both recorded symptoms: the ids were wrong
+and the run was slower (denormals and NaNs in the operand path are slow as well as incorrect).
+
+The cross-check that should have preceded the first wiring, now in `native_proj` behind `STRATA_DENSE_I8_CHECK=1` (MMQ's
+output sampled at 256 positions, the dp4a path sampled at the same ones, MMQ restored so the model is untouched):
+
+| build | worst \|diff\| | max \|ref\| | samples over 1 % |
+|---|---|---|---|
+| before the fix | 4.9365e+05 | 8.4743 | 256 / 256 |
+| after `hc_i8_cvt<F16>` | **8.5523e-02** | 8.4743 | 117 / 256 |
+
+1.0 % relative is the scale int8 activation quantisation predicts, so the Q4_K decode, the `d*sc` / `dmin*m` fold and the
+GEMM all agree with MMQ to quantisation. The fix is a template (`hc_i8_quant_kernel<true>` for f16, `<false>` for bf16),
+for the same reason as `WithMin`: a runtime flag in the operand path costs throughput even when it branches consistently.
+
+**The lesson is the process one, not the dtype one:** a correctness bug and a performance result were read as a single
+verdict ("875.26 tok/s and wrong ids"), and the technique was written off. Cross-checking one projection's numerics
+before wiring - 256 samples, one line of output - would have separated them on the first attempt.
