@@ -6190,6 +6190,15 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     if (!wr || !wgi || !wsg || !wsu || !wsd) return false;
                     pt.mark(kPfRouter, cs);
                     if (!bf16_proj(m.gemm, wr, m.mixed_bf, m.logits, T, v.name("ffn_gate_inp.weight"), err, 0, m.mixed_bf_lo)) return false;
+                    if (std::getenv("STRATA_ROUTER_INFO") != nullptr) {   // once: what the router projection actually is
+                        static bool said = false;
+                        if (!said) {
+                            said = true;
+                            std::fprintf(stderr, "strata router: kind %d data %d ne0 %lld ne1 %lld q8 %d hc_q8 %d N %lld n_expert %lld\n",
+                                         (int) wr->kind, wr->data != nullptr, (long long) wr->ne0, (long long) wr->ne1,
+                                         wr->q8_scale != nullptr, wr->hc_q8 != nullptr, (long long) N, (long long) m.g->n_expert);
+                        }
+                    }
 #ifdef STRATA_WITH_LOOP
                     if (loop_on) strata::kernels::loop_lora_add(m.mixed, (int) N, m.logits, (int) m.g->n_expert, pass, l, strata::kernels::LoopTarget::kMoeGate, (int) T, m.cs);
 #endif
