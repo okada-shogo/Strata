@@ -25,6 +25,9 @@ export STRATA_HC_INJECT_KERNEL=1
 # The tiled NT GEMM for the down projection (Gemm::hc_down, 128x64 tile, 8x4 a thread, BF16x2 folded in
 # smem so the inner loop is one FMA): 184 -> 157 ms, ids identical.
 export STRATA_HC_DOWN_KERNEL=1
+# Resident experts in GPUOS readiness-tier + row-count order, so each MMQ group's rows are contiguous: gate/up
+# 531 -> 489 ms, down 260 -> 237 ms, prefill 849-853 -> 858-863, ids identical.
+export STRATA_MMQ_TIER_SORT=1
 
 # A native (IQ) pack is refused unless --native, --spec >= 2, --expert-profile and --prefill are given.
 exec "$B" --pack "$PACK" \

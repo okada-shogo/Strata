@@ -423,3 +423,15 @@ prompt path - `prompt_f16()` is an AMD rule and false here) is exact (ids identi
 
 cuBLAS already runs this shape at 3.3 TFLOP/s (38% of fp32 peak) - the down shape was the one it handled badly (23%).
 So the `hc_down` result does not transfer to its transpose, and the up keeps its GEMM.
+
+## Expert grouping order: STRATA_MMQ_TIER_SORT=1 (gate/up 531 -> 489, down 260 -> 237)
+
+The MMQ expert groups take their experts in GPUOS readiness-tier and row-count order instead of id order, which keeps a
+group's rows contiguous in the layer's row space. Measured at 2300 tokens, two interleaved pairs, ids identical:
+
+| run | gemm gate/up | gemm down | prefill |
+|---|---|---|---|
+| base | 531 / 534 ms | 260 / 261 ms | 852.8 / 849.2 |
+| **TIER_SORT=1** | **489 / 491 ms** | **237 / 239 ms** | **863.1 / 858.0** |
+
+That is -42 ms and -23 ms in the two expert products, ~+9 tok/s on the prompt. It is set in `run.sh`.
