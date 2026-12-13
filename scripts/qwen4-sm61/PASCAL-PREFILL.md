@@ -303,3 +303,32 @@ needs ~2300 ms, so the remaining 2x is now hyper-connections + attention + the e
 
 Reproduction: `scripts/qwen4-sm61/run.sh` sets both variables; a bare engine run needs
 `STRATA_DENSE_MMQ=1 STRATA_MMQ_KQ=1` in the environment.
+
+## fp16 prompt attention: the kernel is written and 133 ms faster, but the reference is batch-dependent
+
+The fast sm_6x prompt kernels (`qsa_pattn.cu`) are int8-only, so an fp16 KV cache fell back to the decode kernel 32
+queries at a time: 314 ms of the 2679 ms timeline. `qsa_pattn_f16.cu` is the same score/value pair with the K rows
+staged as halves and V read as halves (nothing quantized).
+
+Measured, 2300 tokens, chunk/ctx 8192, kFewRows 32, dense MMQ on, `STRATA_PATTN_SM60=1`, `--kv fp16`:
+
+| | attention | prefill |
+|---|---|---|
+| decode fallback | 314 ms | 818.6-791.7 tok/s |
+| **fp16 kernels** | **242 ms** | **849.3 / 824.5 / 829.5 / 825.4 tok/s** |
+
+Correctness, with `STRATA_PATTN_F16_CHECK=1` (runs `qsa_decode_attn_batch` on the same pools and selection, then
+reports the largest difference over every value):
+
+```
+pattn f16 check: 3137536 values, max |diff| 0, 0 above 1e-5     -- 10 of 10 QSA layers, 767 and 2300 tokens
+```
+
+So the attention values are identical **when both run with the same query batch** (the check calls the decode kernel
+with this path's batch, 96). But the model's greedy continuation still changes, and the reason is a property of the
+reference: `qsa_decode_attn_batch`'s own answer depends on how many queries one call carries. Pinning this path to the
+engine's batch (32) does not restore agreement - and costs 191 ms (433 ms), so it is not a fix.
+
+Until that batch dependence is understood this stays behind `STRATA_PATTN_SM60` (off by default) and is not a verified
+number. The int8 form of the same kernels is bit-exact and measures 181 ms, but needs `--kv int8`, which changes what
+is cached.

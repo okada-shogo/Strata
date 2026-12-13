@@ -6,6 +6,7 @@
 // `(float) k * q`, and the value fold reads four halves a thread. Nothing is quantized: the arithmetic is the fp16
 // cache's own values in fp32, exactly what the decode kernel does, so accuracy does not move.
 #include "strata/kernels/qsa_pattn.hpp"
+#include "strata/kernels/qsa_decode_attn.hpp"   // STRATA_PATTN_F16_CHECK: the reference the fp16 kernels are compared with
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/core/geometry.hpp"
 
@@ -306,6 +307,40 @@ __global__ void __launch_bounds__(64) ps_value_d4_f16_kernel(QsaAttnPools p, con
     }
 }
 
+
+// ---------------------------------------------------------------------------------------------------------------------
+// STRATA_PATTN_F16_CHECK=1: run the decode kernel on the same pools and selection and report where the fp16 kernels
+// differ. One line a call: the largest |difference|, its position, and how many of the values differ at all. The
+// decode kernel's result is what the run keeps, so a check run is also a normal run.
+__global__ void f16_vs_ref_kernel(const float* __restrict__ a, const float* __restrict__ b, int64_t n, float* __restrict__ out,
+                                  int64_t* __restrict__ at) {
+    __shared__ float smax[256];
+    __shared__ int64_t sidx[256];
+    float m = 0.0f;
+    int64_t mi = -1;
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x) {
+        const float d = fabsf(a[i] - b[i]);
+        if (d > m) { m = d; mi = i; }
+    }
+    smax[threadIdx.x] = m;
+    sidx[threadIdx.x] = mi;
+    __syncthreads();
+    for (int st = 128; st > 0; st >>= 1) {
+        if (threadIdx.x < st && smax[threadIdx.x + st] > smax[threadIdx.x]) {
+            smax[threadIdx.x] = smax[threadIdx.x + st];
+            sidx[threadIdx.x] = sidx[threadIdx.x + st];
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0 && smax[0] > out[0]) { out[0] = smax[0]; at[0] = sidx[0]; }
+}
+__global__ void f16_vs_ref_count_kernel(const float* __restrict__ a, const float* __restrict__ b, int64_t n,
+                                        int* __restrict__ cnt, float tol) {
+    int c = 0;
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
+        if (fabsf(a[i] - b[i]) > tol) ++c;
+    atomicAdd(cnt, c);
+}
 }  // namespace
 
 bool qsa_pattn_batch_f16(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
@@ -324,7 +359,20 @@ bool qsa_pattn_batch_f16(const float* q, const QsaAttnPools& pools, const int32_
     const int64_t max_batch = (int64_t) (scratch_floats / per_q);
     if (max_batch < 1) return false;
     const int64_t n_batches = (n_q + max_batch - 1) / max_batch;
+    // NOTE (measured): pinning this to the engine's attn_batch (32) does NOT make the model's output agree with the
+    // decode fallback, and it costs 191 ms (433 vs 242 ms): qsa_decode_attn_batch's own answer depends on how many
+    // queries one call carries, so this path is bit-exact only against the same query batch (see the check below).
     const int64_t batch = (n_q + n_batches - 1) / n_batches;
+    {   // once: what this path was asked for (STRATA_PATTN_F16_TRACE=1)
+        static const bool tr = [] { const char* v = std::getenv("STRATA_PATTN_F16_TRACE"); return v && v[0] == '1'; }();
+        static bool said = false;
+        if (tr && !said) {
+            said = true;
+            std::fprintf(stderr, "pattn f16: n_q %lld chunks %d per_q %llu max_batch %lld batch %lld scratch %llu\n",
+                         (long long) n_q, n_chunks, (unsigned long long) per_q, (long long) max_batch, (long long) batch,
+                         (unsigned long long) scratch_floats);
+        }
+    }
     for (int64_t t0 = 0; t0 < n_q; t0 += batch) {
         const int64_t nb = n_q - t0 < batch ? n_q - t0 : batch;
         const dim3 g1((unsigned) n_chunks, (unsigned) s.n_head_kv, (unsigned) nb);
@@ -346,6 +394,45 @@ bool qsa_pattn_batch_f16(const float* q, const QsaAttnPools& pools, const int32_
                          cudaGetErrorString(e));
         }
         return false;
+    }
+    {   // STRATA_PATTN_F16_CHECK=1: the same queries through qsa_decode_attn_batch, then |difference| over all values
+        static const bool check = [] { const char* v = std::getenv("STRATA_PATTN_F16_CHECK"); return v && v[0] == '1'; }();
+        if (check) {
+            const size_t n = (size_t) n_q * (size_t) s.n_head * (size_t) HD;
+            static float* d_mine = nullptr;
+            static float* d_max = nullptr;
+            static int* d_cnt = nullptr;
+            static int64_t* d_at = nullptr;
+            if (d_mine == nullptr) {
+                cudaMalloc(&d_mine, n * sizeof(float));
+                cudaMalloc(&d_max, sizeof(float));
+                cudaMalloc(&d_cnt, sizeof(int));
+                cudaMalloc(&d_at, sizeof(int64_t));
+            }
+            cudaMemcpyAsync(d_mine, attn, n * sizeof(float), cudaMemcpyDeviceToDevice, st);
+            for (int64_t t0 = 0; t0 < n_q; t0 += batch) {
+                const int64_t nb = n_q - t0 < batch ? n_q - t0 : batch;
+                qsa_decode_attn_batch(q + (size_t) t0 * s.n_head * HD, pools, ids + (size_t) t0 * cap,
+                                      steps + (size_t) t0 * kStepCount, cap, s, scratch, attn + (size_t) t0 * s.n_head * HD,
+                                      nb, stream);
+            }
+            float zero = 0.0f;
+            cudaMemcpy(d_max, &zero, sizeof(float), cudaMemcpyHostToDevice);
+            cudaMemcpy(d_cnt, &zero, sizeof(int), cudaMemcpyHostToDevice);
+            f16_vs_ref_kernel<<<64, 256, 0, st>>>(d_mine, attn, (int64_t) n, d_max, d_at);
+            f16_vs_ref_count_kernel<<<64, 256, 0, st>>>(d_mine, attn, (int64_t) n, d_cnt, 1e-5f);
+            float mx = 0.0f;
+            int cnt = 0;
+            int64_t at = -1;
+            cudaMemcpy(&mx, d_max, sizeof(float), cudaMemcpyDeviceToHost);
+            cudaMemcpy(&cnt, d_cnt, sizeof(int), cudaMemcpyDeviceToHost);
+            cudaMemcpy(&at, d_at, sizeof(int64_t), cudaMemcpyDeviceToHost);
+            const int64_t per_q = (int64_t) s.n_head * HD;
+            std::fprintf(stderr,
+                         "pattn f16 check: %lld values, max |diff| %.9g, %d above 1e-5, worst at query %lld head %lld dim %lld\n",
+                         (long long) n, (double) mx, cnt, (long long) (at / per_q), (long long) ((at % per_q) / HD),
+                         (long long) (at % HD));
+        }
     }
     return true;
 }
