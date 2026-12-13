@@ -465,6 +465,31 @@ bool qsa_pattn_batch_f16(const float* q, const QsaAttnPools& pools, const int32_
                              "pattn f16 host check: max |diff| %.9g at %zu (query %lld head %lld dim %lld): mine %.9g decode %.9g\n",
                              (double) hm, hi, (long long) (hi / pq), (long long) ((hi % pq) / HD), (long long) (hi % HD),
                              (double) h_a[hi], (double) h_b[hi]);
+                // the pattern: mismatches per dimension block (which 32-dim slice) and per head, and per query parity
+                long long bd[8] = {}, bh[8] = {}, qodd = 0, qeven = 0, nbad = 0;
+                for (size_t i = 0; i < n; ++i) {
+                    if (fabsf(h_a[i] - h_b[i]) <= 1e-3f) continue;
+                    ++nbad;
+                    bd[(i % HD) / 32] += 1;
+                    bh[((i % pq) / HD)] += 1;
+                    if ((i / pq) & 1) ++qodd; else ++qeven;
+                }
+                {   // where does this value live in the reference? (a permutation shows up as a clean offset)
+                    const size_t q = hi / pq, h = (hi % pq) / HD, d = hi % HD;
+                    const float mine = h_a[hi];
+                    size_t best = 0;
+                    float bd2 = 1e30f;
+                    for (size_t i = q * pq; i < (q + 1) * pq; ++i) {
+                        const float dd = fabsf(h_b[i] - mine);
+                        if (dd < bd2) { bd2 = dd; best = i; }
+                    }
+                    std::fprintf(stderr,
+                                 "pattn f16 locate: mine[q %zu h %zu d %zu] %.9g == decode[q %zu h %zu d %zu] %.9g (|d| %.3g)\n",
+                                 q, h, d, (double) mine, q, (best % pq) / HD, best % HD, (double) h_b[best], (double) bd2);
+                }
+                std::fprintf(stderr, "pattn f16 pattern: %lld bad of %lld | per dim32 %lld %lld %lld %lld %lld %lld %lld %lld | per head %lld %lld %lld %lld %lld %lld %lld %lld | q even/odd %lld %lld\n",
+                             nbad, (long long) n, bd[0], bd[1], bd[2], bd[3], bd[4], bd[5], bd[6], bd[7], bh[0], bh[1],
+                             bh[2], bh[3], bh[4], bh[5], bh[6], bh[7], qeven, qodd);
             }
             float a4[4] = {}, b4[4] = {};
             cudaMemcpy(a4, d_mine, 4 * sizeof(float), cudaMemcpyDeviceToHost);
