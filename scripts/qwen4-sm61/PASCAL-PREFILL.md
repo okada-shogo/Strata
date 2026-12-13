@@ -381,9 +381,9 @@ accumulators a thread, a shared-memory tree reduce. Measured at 2300 tokens:
 | cuBLAS N=4 | 90 ms | 837.7 tok/s |
 | **hc_inject** | **44 ms** | **846.6 / 842.3 / 850.0 / 850.7 tok/s** (four runs, inject 44 ms every time) |
 
-Same output ids (`653 357 22 22 15 16401 ...`). The kernel is bandwidth-bound as written (~170 GB/s counting the
-weight rows each block re-reads from L2); taking several token rows a block would cut that traffic about 4x and is the
-next step on it.
+Same output ids (`653 357 22 22 15 16401 ...`). Measured and rejected: taking four token rows a block (to read the weight rows once for four) made it worse -
+44 -> 64 ms - because each thread then issues four strided x streams and the sixteen accumulators cost occupancy. One
+row a block stays.
 
 Two attempts before this one, both measured and both rejected: folding the inject rows onto the down projection's N
 (one 8192x260 GEMM) removed the inject entirely but pushed the down stage 184 -> 261 ms at N=260 and 270 ms at N=288,
