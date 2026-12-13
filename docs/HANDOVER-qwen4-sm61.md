@@ -596,3 +596,22 @@ qsa_decode_attn_batch").
 
 The attention block is therefore closed as measured: ~181-183 ms for causal attention at these dimensions on this card,
 from the implementation that runs, with the alternative unable to be engaged.
+
+### CORRECTION: attention already runs the sm_6x kernels - `qsa_pattn.cu`, not `qsa_pattn_f16.cu`
+
+Every earlier note in this file that blames a silent refusal and a decode-loop fallback is wrong, and the error was
+naming rather than measurement:
+
+```
+qsa_pattn.cu:417      bool qsa_pattn_batch(...)        <- what prefill.cpp calls, and what runs
+qsa_pattn_f16.cu      bool qsa_pattn_batch_f16(...)    <- a different function, never called on this path
+```
+
+Nothing about `qsa_pattn_f16.cu` could have changed the 181-183 ms, which is why CHUNK 64 -> 32 and NCM 33 -> 128 were
+both inert - and why the trace added inside its shape guard never fired even with the capacity guard satisfied. The
+engine's line ("the prompt path's QSA attention on the sm_6x score / value kernels (bit for bit qsa_decode_attn_batch;
+int8 K/V)") was accurate; it describes `qsa_pattn.cu`.
+
+So the attention block is closed as measured: **181-183 ms is the sm_6x int8 prompt kernel's own cost** at these
+dimensions on this card, with no refused alternative waiting behind a guard. The rule that would have saved three
+sweeps: resolve the SYMBOL to its defining file before editing an implementation.
