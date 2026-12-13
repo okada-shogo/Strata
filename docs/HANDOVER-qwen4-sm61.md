@@ -557,3 +557,22 @@ That leaves the branch after it, the `qsa_decode_attn_batch` loop (prefill.cpp ~
 were wrong (first the CHUNK experiment, then a conclusion drawn from a run that had died at load with
 `STRATA_HC_REQ8: cudaMalloc failed`). The rule that would have caught the second: check the log contains a prefill line
 before concluding anything from a missing trace line.
+
+### The 183 ms is the decode loop BECAUSE qsa_pattn_batch refuses - and the refusal is silent
+
+Full chain, each link from a printed line or a source location (idle card, `STRATA_PATTN_F16_TRACE=1`):
+
+1. `strata prefill: QSA layers: norm + rope in one pass on, attention gate in the attention epilogue off` -> `gated == false`.
+2. `qsa_prompt_attn.cu:3746`: `if (cc[dev] < 75) return false;` - this card is sm_61, so the tensor-core prompt kernel
+   launches nothing.
+3. `strata pattn: STRATA_PATTN_SM60=1: the prompt path's QSA attention on the sm_6x score / value kernels (bit for bit
+   qsa_decode_attn_batch; int8 K/V)` -> `pattn_mode() == 1`, so the f16 branch IS entered.
+4. No `pattn f16: n_q ...` line follows -> `qsa_pattn_batch(...)` returned false **before** its trace, because that
+   trace sits after `if (max_batch < 1) return false;`.
+5. Therefore the body after it runs - the `qsa_decode_attn_batch` loop (prefill.cpp ~6172) - and that is the 183 ms.
+
+Two consequences. The `CHUNK` 64 -> 32 change could not have moved anything (the kernel never launched), which is why it
+measured 182-183 both ways. And the attention question is now "why does `qsa_pattn_batch` refuse?", not "how do we tile
+it" - the engine prints that it is running the sm_6x kernels while the guard has refused them, so the trace is
+misleading as written. The next change there is a distinct trace *before* the `max_batch < 1` return, which says whether
+the scratch is too small (`scratch_floats < per_q`) or something else refused.
