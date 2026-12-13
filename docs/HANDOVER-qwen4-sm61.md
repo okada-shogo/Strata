@@ -217,17 +217,39 @@ Two tools, both committed and self-contained (`nvcc -arch=sm_61`, no engine buil
 | naive, a thread an output | 55.6-66.8 ms | 179-193 GMAC/s |
 | tiled, 32 rows x 8 tokens a block, weights + q8_1 staged in shared memory | 9.5-10.1 ms | **1067-1126 GMAC/s** (5.8-6.0x) |
 
-**The bar, and why the earlier "closed" verdict was wrong.** gate/up MACs = T x layers x E x (8192 x 1024), and E (experts
-routed per token) was never measured - it was assumed:
+**The bar - CORRECTED 2026-12-14, the arithmetic above used the wrong dimensions.**
+
+The expert tensors, read from the GGUF itself (`qwen4exp.expert_feed_forward_length = 512`,
+`embedding_length = 2048`) and from the pack index (`blk.4.ffn_gate_exps.weight [2048, 512, 256]`,
+`ffn_down_exps.weight [512, 2048, 256]`), are **512 x 2048 per expert, not 8192 x 1024**:
 
 ```
-E = 8:  6.2 TMAC in 489 ms -> 12.6 TMAC/s  (71% of the 1080's ~17.7 dp4a peak - implausibly high)
-E = 4:  3.1 TMAC           ->  6.3 TMAC/s  (36% of peak - plausible)
+gate/up:  2300 tok x 40 layers x 8 experts x 2 x (512 x 2048) = 1.543 TMAC in 488 ms -> 3.16 TMAC/s
+down:     2300 tok x 40 layers x 8 experts x     (2048 x 512) = 0.772 TMAC in 237 ms -> 3.26 TMAC/s
 ```
 
-So the bar is 6-13 TMAC/s and the tiled probe is 3-12x short. The remaining levers (8x4 register blocking through uint4
-loads, double buffering) are worth 2-4x, which lands in range only at the low end of that bar. **Measure E from a run
-before closing this route either way** - the engine prints the routed expert counts.
+Against the 1080's ~17.7 TMAC/s dp4a peak that is **18 %**, not 71 %. The earlier "12.6 TMAC/s" was 4x too high because
+it multiplied by (8192 x 1024) instead of (512 x 2048). So the expert GEMM is NOT at llama.cpp's ceiling, and the
+question "is dp4a slow because it has to be" was answered with a wrong number.
+
+**What the same run says the ceiling actually is.** The dense Q4_K projections go through the same MMQ kernels on the
+same card, and their shapes are in the pack index too:
+
+| stage | tensors | MAC (prompt) | ms | rate | % of 17.7 dp4a |
+|---|---|---|---|---|---|
+| gdn (30 layers) | attn_qkv 8192x2048 + attn_gate 4096x2048 | 1.737 TMAC | 311 | 5.58 TMAC/s | **31 %** |
+| gdn out proj | ssm_out 2048x4096 | 0.579 TMAC | 109 | 5.31 TMAC/s | **30 %** |
+| experts gate/up | IQ1_S 512x2048 x8 | 1.543 TMAC | 488 | 3.16 TMAC/s | **18 %** |
+| experts down | IQ2_S 2048x512 x8 | 0.772 TMAC | 237 | 3.26 TMAC/s | **18 %** |
+
+So the dense path reaches 5.5 TMAC/s where the expert path reaches 3.2. The reason is tile fill, not the IQ1_S dot: a
+2300-token prompt routes 8 of 256 experts per token, and the run reports 8,972 expert-layer slots over 40 layers
+(= 224 distinct experts a layer), i.e. **~82 token-rows per expert**. A 64-row MMQ tile is 82/128 = 64 % full, and
+0.64 x 31 % = 20 %, which is the measured 18 %. At 4,600 tokens the same config measured gate/up +13 % per token
+(0.607 vs 0.537 ms/token), which is the fill going 82/128 -> 143/192 = 75 % (+17 % predicted).
+
+Consequence: the expert GEMM has no cheap 2x in it (the fill is set by the routing, not the kernel), but the *dense*
+31 % is itself low for dp4a - llama.cpp's Q4_K normally reaches 50-70 % on a large shape. That is the open question.
 
 ## Second-opinion review, ranked by gain per effort
 
