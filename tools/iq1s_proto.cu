@@ -1,30 +1,14 @@
-// tools/iq1s_proto.cu - the rate probe for the IQ1_S expert GEMM: one expert block (1024 rows x 8192) against 64 q8_1 token
-// vectors, using the decoded-validated iq1s dot. Measured 2026-12-13 on the GTX 1080: 160.63 GMAC/s.
+// tools/iq1s_proto.cu - the rate probe for the IQ1_S expert GEMM: one expert block (1024 rows x 8192) against 64 q8_1
+// token vectors, using the validated iq1s dot (see tools/iq1s_validator.cu for the correctness gate).
 //
-// That is ~0.16 TMAC/s, ~75x below the ~12 TMAC/s the MMQ gate/up stage implies and ~100x below dp4a peak, so a
-// one-thread-per-output kernel with no reuse is hopeless: each thread re-reads a 1.6 KB weight row and the 9 KB
-// q8_1 vector and the grid lookups are random. The real kernel must be tiled from the first line - q8_1 staged and
-// shared across rows, weights via 16-byte uint4 loads, 8x4 register blocking - as Gemm::hc_down had to be (it went
-// 1.15 -> 2.45 TFLOP/s once tiled).
+// Measured 2026-12-13 on the GTX 1080: 160.63 GMAC/s (10.74 GMAC in 66.844 ms) = ~0.16 TMAC/s, ~75x below the ~12
+// TMAC/s the MMQ gate/up stage implies and ~100x below dp4a peak. A one-thread-per-output kernel with no reuse is
+// hopeless - each thread re-reads a 1.6 KB weight row and the 9 KB q8_1 vector, and the grid lookups are random. The
+// real kernel must be tiled from the first line (q8_1 staged and shared across rows, weights via 16-byte uint4 loads,
+// 8x4 register blocking), as Gemm::hc_down had to be - it went 1.15 -> 2.45 TFLOP/s once tiled.
 //
 // Build: nvcc -O3 -arch=sm_61 -o iq1s_proto tools/iq1s_proto.cu && ./iq1s_proto
-#include <cstdio>
-#include <cstdint>
-#include <cuda_fp16.h>
-
-#define NGRID_IQ1S 2048
-__device__ const uint32_t iq1s_grid_gpu[NGRID_IQ1S] = {
-// copied verbatim from engine/src/kernels/cuda/iq_kernels.cu) against an independently written integer reference that
-// unpacks the same grid indices a different way. Both sides are exact integers, so the comparison must be 0, not close.
-//
-// Build and run (no engine build needed; the grid table is inlined below, extracted verbatim from
-// engine/third_party/strata-ggml/ggml/src/ggml-common.h between GGML_TABLE_BEGIN and GGML_TABLE_END):
-//
-//   nvcc -O2 -arch=sm_61 -o iq1s_validator tools/iq1s_validator.cu && ./iq1s_validator
-//
-// What it caught, and why it exists: the first versions disagreed by ~1e3 on sums of ~2e3, which turned out to be the
-// harness passing ONE block_q8_1 where the decoder indexes EIGHT (bq8_1[iqs], one per 32-value sub-block). A wrong
-// nibble or byte order inside a group GEMM would have looked exactly like that - a shift in the ids, no crash.
+// standalone IQ1_S decode validator: the tree's dp4a decoder vs a float reference that builds val_i = d*sc*(nibble+delta)
 #include <cstdio>
 #include <cstdint>
 #include <cuda_fp16.h>
