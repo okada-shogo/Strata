@@ -648,3 +648,21 @@ for the same reason as `WithMin`: a runtime flag in the operand path costs throu
 **The lesson is the process one, not the dtype one:** a correctness bug and a performance result were read as a single
 verdict ("875.26 tok/s and wrong ids"), and the technique was written off. Cross-checking one projection's numerics
 before wiring - 256 samples, one line of output - would have separated them on the first attempt.
+
+### dense_i8, correctly wired: ids identical, `gdn` 413 ms against 309 - the per-call decode is the cost
+
+With the f16 fix and `STRATA_DENSE_I8=1`, same batch:
+
+| arm | prefill | gdn | qsa proj | gdn out | ids |
+|---|---|---|---|---|---|
+| base (MMQ) | **936.59** | 309 | 126 | 107 | 653 357 22 22 15 |
+| `STRATA_DENSE_I8=1` | 897.49 | 413 | 124 | 140 | 653 357 22 22 15 |
+
+The ids now MATCH, which confirms the f16/bf16 diagnosis was the whole correctness fault - and it also shows int8
+activation quantisation does not disturb this model's output at 32 tokens, contrary to what the 1 % per-element error
+suggested. The performance verdict survives the fix: +104 ms on `gdn` alone, because each call decodes `N*K` int8 codes
+plus two `N*K/32` float arrays (27 MB for the 8192x2048 qkv) and the GEMM's 6.83-vs-5.58 advantage is worth only ~50 ms.
+
+So the technique is **correct and slower**, and the remaining variant is the one the earlier note named: hold the decoded
+codes resident (a load-time repack, ~+660 MB of VRAM on an 8 GiB card already holding ~5 GiB of expert cache), which
+trades the decode cost for expert streaming. Unmeasured, and the only reason it is not simply closed.
