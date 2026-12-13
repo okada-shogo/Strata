@@ -4259,6 +4259,10 @@ ColdTrace g_cold;
 bool native_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,
                  std::string& err, int64_t ldy = 0, int64_t ldx = 0) {
     if (!w->native_data) { err = "prefill: " + name + " has no native GGUF blocks (run with --native)"; return false; }
+    // STRATA_DENSE_I8 was tried here and REMOVED: the pre-decoded path measured 875.26 tok/s against MMQ's 942.02
+    // (gdn 408 vs 307, gdn out 141 vs 107) - the per-call decode plus the min term's global reads cost more than the
+    // 6.83-vs-5.58 GEMM rate saves - and the output ids did not match (4652 207787 69 against 653 357 22 22 15), so
+    // either the activation quantisation or the decode was wrong as well. Gemm::dense_i8 stays as the measured tool.
     const bool ct = g_cold.begin();
     gm.native(X, w->native_type, w->native_data, Y, T, w->ne1, w->ne0, ldy, 0.0f, ldx);
     if (ct) g_cold.end("native", name, T, w->ne1, w->ne0);

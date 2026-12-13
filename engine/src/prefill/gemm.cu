@@ -1156,7 +1156,7 @@ __device__ __forceinline__ float hc_i8_bf16(const uint16_t h) { return __uint_as
 __global__ void __launch_bounds__(256) hc_i8_quant_kernel(const uint16_t* __restrict__ X,
                                                           const uint16_t* __restrict__ X_lo, int64_t ldx,
                                                           int8_t* __restrict__ Xq, float* __restrict__ Sx,
-                                                          int64_t T, int64_t K) {
+                                                          float* __restrict__ Xsum, int64_t T, int64_t K) {
     const int lane = threadIdx.x & 31;
     const int g = threadIdx.x >> 2;                       // four threads a block, 64 blocks a CTA
     const int64_t blk = (int64_t) blockIdx.x * 64 + g;
@@ -1188,9 +1188,17 @@ __global__ void __launch_bounds__(256) hc_i8_quant_kernel(const uint16_t* __rest
         int t = s > 0.0f ? (int) lrintf(v[i] / s) : 0;
         q[i] = (char) (t < -127 ? -127 : (t > 127 ? 127 : t));
     }
+    int qs8 = 0;   // the block's sum of codes, for a K-quant's min term (only read when the caller asks for it)
+#pragma unroll
+    for (int i = 0; i < 8; ++i) qs8 += q[i];
+    qs8 += __shfl_xor_sync(0xffffffffu, qs8, 1);
+    qs8 += __shfl_xor_sync(0xffffffffu, qs8, 2);
     if (ok) {
         *reinterpret_cast<int2*>(&Xq[row * K + blk * 32 + (int64_t) (lane & 3) * 8]) = *reinterpret_cast<int2*>(q);
-        if ((lane & 3) == 0) Sx[row * (K / 32) + blk] = s;
+        if ((lane & 3) == 0) {
+            Sx[row * (K / 32) + blk] = s;
+            if (Xsum != nullptr) Xsum[row * (K / 32) + blk] = (float) qs8 * s;
+        }
     }
 }
 
@@ -1321,7 +1329,7 @@ bool Gemm::hc_i8(const uint16_t* X, const uint16_t* X_lo, int64_t ldx, const voi
         cap_s = need_s > cap_s ? need_s : cap_s;
     }
     const dim3 qgrid((unsigned) ((K / 32 + 63) / 64), (unsigned) T);
-    hc_i8_quant_kernel<<<qgrid, 256, 0, (cudaStream_t) stream_>>>(X, X_lo, ldx > 0 ? ldx : K, xq, xs, T, K);
+    hc_i8_quant_kernel<<<qgrid, 256, 0, (cudaStream_t) stream_>>>(X, X_lo, ldx > 0 ? ldx : K, xq, xs, nullptr, T, K);
     if (cudaGetLastError() != cudaSuccess) { (void) cudaGetLastError(); return false; }
     const dim3 grid((unsigned) ((N + HI_BN - 1) / HI_BN), (unsigned) ((T + HI_BM - 1) / HI_BM));
     if (Wmn != nullptr)
@@ -1330,6 +1338,84 @@ bool Gemm::hc_i8(const uint16_t* X, const uint16_t* X_lo, int64_t ldx, const voi
     else
         hc_i8_gemm_kernel<false><<<grid, HI_NT, 0, (cudaStream_t) stream_>>>(xq, xs, (const int8_t*) W, S, Y, (int) T,
                                                                             (int) N, (int) K, (int) ldy, nullptr, nullptr);
+    if (cudaGetLastError() != cudaSuccess) { (void) cudaGetLastError(); return false; }
+    return true;
+}
+
+// ---- STRATA_DENSE_I8: the dense Q4_K projections as pre-decoded int8 + scales --------------------------------------
+// The probe (tools/dp4a_probe.cu, DP4A_Q4K=1) measured decode-inside-the-GEMM at 2.52 TMAC/s and pre-decoded int8 at
+// 6.83, against MMQ's 5.58 - so the decode has to happen ONCE per tensor, not once per tile. This decodes a Q4_K
+// tensor into int8 codes (0..15) with d*sc and dmin*m per 32 values, then runs the hc_i8 GEMM's min-term instantiation.
+struct Q4KBlock { uint16_t d, dmin; uint8_t scales[12]; uint8_t qs[128]; };
+
+__device__ __forceinline__ void q4k_scale_min_dev(int j, const uint8_t* q, int& d, int& m) {
+    if (j < 4) { d = q[j] & 63; m = q[j + 4] & 63; }
+    else {
+        d = (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4);
+        m = (q[j + 4] >> 4) | ((q[j] >> 6) << 4);
+    }
+}
+
+__global__ void __launch_bounds__(128) q4k_decode_kernel(const Q4KBlock* __restrict__ W, int8_t* __restrict__ Wq,
+                                                         float* __restrict__ Wsc, float* __restrict__ Wmn, int N,
+                                                         int K) {
+    const int64_t blk = (int64_t) blockIdx.x * 128 + threadIdx.x;   // a 32-value sub-block of one column
+    const int64_t ns = K / 32;
+    if (blk >= ns) return;
+    const int64_t col = blockIdx.y;
+    const Q4KBlock& b = W[col * (K / 256) + (blk / 8)];
+    const int j = (int) (blk & 7);
+    const uint8_t* q = b.qs + (j >> 1) * 32;
+    const int shift = (j & 1) ? 4 : 0;
+    int sc = 0, mn = 0;
+    q4k_scale_min_dev(j, b.scales, sc, mn);
+    const float d = __half2float(*reinterpret_cast<const __half*>(&b.d));
+    const float dm = __half2float(*reinterpret_cast<const __half*>(&b.dmin));
+    Wsc[col * ns + blk] = d * (float) sc;
+    Wmn[col * ns + blk] = dm * (float) mn;
+    for (int l = 0; l < 32; l += 4) {
+        int packed = 0;
+        for (int t = 0; t < 4; ++t) packed |= (int) ((q[l + t] >> shift) & 0xF) << (8 * t);
+        *reinterpret_cast<int*>(&Wq[col * K + blk * 32 + l]) = packed;
+    }
+}
+
+bool Gemm::dense_i8(const uint16_t* X, const void* Wq4k, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy) {
+    if (T <= 0 || N <= 0 || K <= 0 || X == nullptr || Wq4k == nullptr || Y == nullptr) return false;
+    if (K % 256 != 0 || K % 32 != 0) return false;
+    if (ldy <= 0) ldy = N;
+    static int8_t* wq = nullptr;
+    static float* wsc = nullptr, *wmn = nullptr, *xq8 = nullptr, *xsc = nullptr, *xsum = nullptr;
+    static int64_t cap_w = 0, cap_wsc = 0, cap_x = 0;
+    const int64_t ns = K / 32;
+    if (N * K > cap_w) {
+        if (wq) { (void) cudaFree(wq); (void) cudaFree(wsc); (void) cudaFree(wmn); }
+        if (cudaMalloc((void**) &wq, (size_t) (N * K)) != cudaSuccess ||
+            cudaMalloc((void**) &wsc, (size_t) (N * ns) * sizeof(float)) != cudaSuccess ||
+            cudaMalloc((void**) &wmn, (size_t) (N * ns) * sizeof(float)) != cudaSuccess) {
+            (void) cudaGetLastError(); wq = nullptr; wsc = wmn = nullptr; cap_w = 0; return false;
+        }
+        cap_w = N * K; cap_wsc = N * ns;
+    }
+    if (T * K > cap_x) {
+        if (xq8) { (void) cudaFree(xq8); (void) cudaFree(xsc); (void) cudaFree(xsum); }
+        if (cudaMalloc((void**) &xq8, (size_t) (T * K)) != cudaSuccess ||
+            cudaMalloc((void**) &xsc, (size_t) (T * ns) * sizeof(float)) != cudaSuccess ||
+            cudaMalloc((void**) &xsum, (size_t) (T * ns) * sizeof(float)) != cudaSuccess) {
+            (void) cudaGetLastError(); xq8 = nullptr; xsc = xsum = nullptr; cap_x = 0; return false;
+        }
+        cap_x = T * K;
+    }
+    const dim3 dgrid((unsigned) ((ns + 127) / 128), (unsigned) N);
+    q4k_decode_kernel<<<dgrid, 128, 0, (cudaStream_t) stream_>>>(reinterpret_cast<const Q4KBlock*>(Wq4k),
+                                                                 (int8_t*) wq, wsc, wmn, (int) N, (int) K);
+    if (cudaGetLastError() != cudaSuccess) { (void) cudaGetLastError(); return false; }
+    const dim3 qgrid((unsigned) ((ns + 63) / 64), (unsigned) T);
+    hc_i8_quant_kernel<<<qgrid, 256, 0, (cudaStream_t) stream_>>>(X, nullptr, K, (int8_t*) xq8, xsc, xsum, T, K);
+    if (cudaGetLastError() != cudaSuccess) { (void) cudaGetLastError(); return false; }
+    const dim3 g((unsigned) ((N + HI_BN - 1) / HI_BN), (unsigned) ((T + HI_BM - 1) / HI_BM));
+    hc_i8_gemm_kernel<true><<<g, HI_NT, 0, (cudaStream_t) stream_>>>((const int8_t*) xq8, xsc, (const int8_t*) wq, wsc,
+                                                                     Y, (int) T, (int) N, (int) K, (int) ldy, wmn, xsum);
     if (cudaGetLastError() != cudaSuccess) { (void) cudaGetLastError(); return false; }
     return true;
 }

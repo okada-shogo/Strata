@@ -489,3 +489,23 @@ decoded to int8, with one scale per 32 values, beat MMQ by 1.22x on the same sha
 
 So the dense path's ~85 ms is reachable ONLY as a load-time (or per-layer scratch) repack of Q4_K to int8 codes plus
 scales, plus the min-term correction `-dmin*m*sum(a)` the GEMM must apply - not as a kernel that decodes on the fly.
+
+### STRATA_DENSE_I8 tried and removed: 875.26 tok/s against 942.02, and the ids did not match
+
+The pre-decoded dense path (`q4k_decode_kernel` -> int8 codes + `d*sc` / `dmin*m` -> `hc_i8_gemm_kernel<true>`, wired into
+`native_proj` for `native_type == 12`) was measured against the banked configuration in one batch:
+
+| arm | prefill | gdn | qsa proj | gdn out | ids |
+|---|---|---|---|---|---|
+| base (MMQ) | **942.02** | 307 | 125 | 107 | 653 357 22 22 15 16401 |
+| STRATA_DENSE_I8=1 | 875.26 | 408 | 123 | 141 | 4652 207787 69 … |
+
+Two independent faults. The decode is not free: it runs per call, writing `N*K` int8 codes plus two `N*K/32` float
+arrays for every projection (27 MB for the 8192 x 2048 qkv, twice a layer), and the min term reads its per-column array
+from global in the epilogue - together ~155 ms more than the 6.83-vs-5.58 GEMM rate saves. And the result is numerically
+wrong, so either the activation quantisation or the nibble/scale decode is incorrect; `gdn out` rising 107 -> 141 while
+`qsa proj` stayed flat suggests the decode itself is not the whole story.
+
+The branch is removed from `native_proj` with this measurement in its place; `Gemm::dense_i8` and the templated
+`hc_i8_gemm_kernel<true>` stay as the tools a future attempt would start from. The probe's 6.83 TMAC/s remains a real
+rate for *codes already in memory* - what this shows is that producing them per call costs more than the rate buys.

@@ -123,6 +123,10 @@ public:
                int64_t T, int64_t N, int64_t K, int64_t ldy = 0, const float* Wmn = nullptr,
                const float* Wsum = nullptr);
 
+    /// The dense projections' Q4_K weights pre-decoded once to int8 codes + d*sc / dmin*m per 32 values, then the
+    /// same dp4a GEMM with the min-term correction. False when the shape does not fit (the caller keeps its GEMM).
+    bool dense_i8(const uint16_t* X, const void* Wq4k, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy = 0);
+
     /// The hyper-connection inject (out[T x HC] = x[T x K] bf16 . w[HC x K] bf16) as a purpose-built GEMV: false when
     /// the shape is not this one (the caller keeps its GEMM).
     bool hc_inject(const uint16_t* X, int64_t ldx, const uint16_t* W, float* Y, int64_t T, int64_t HC, int64_t K);
