@@ -37,6 +37,13 @@ bool qsa_pattn_batch(const float* q, const QsaAttnPools& pools, const int32_t* i
                      const QsaShapes& s, float* scratch, uint64_t scratch_floats, float* attn, int64_t n_q,
                      void* stream);
 
+/// The same for an **fp16** KV cache (qsa_pattn_f16.cu): same structure, same order, same scratch layout, with the K
+/// rows staged as halves and the V fold reading halves -- nothing quantized, so accuracy does not move from the fp16
+/// decode kernel. False: not applicable (int8 / q4 / fp8 pools, or another shape) or a launch failed.
+bool qsa_pattn_batch_f16(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                         int64_t cap, const QsaShapes& s, float* scratch, uint64_t scratch_floats, float* attn,
+                         int64_t n_q, void* stream);
+
 /// The same without the compute-capability test, for src/kernels/qsa_pattn_parity.cpp (it runs the kernels on any card
 /// to compare them with the decode kernels' output). False in a build without the sm_6x kernels.
 bool qsa_pattn_batch_any_arch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
