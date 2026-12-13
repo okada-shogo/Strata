@@ -409,3 +409,17 @@ because the stage is 6% of the timeline.
 What made the difference: 16-byte staging loads (the row starts are provably 16-byte aligned), folding the BF16x2 low
 part into the high part in shared memory so the inner loop is one FMA an element instead of two, and giving each thread
 8x4 outputs so each shared-memory read feeds eight FMAs instead of four.
+
+### The same kernel on the up projection: rejected (117 -> 160 ms)
+
+The up is the same product transposed: `gated = lo16 . wu`, `[T x 256] x [8192 x 256]^T` - K = 256 instead of 8192, N =
+8192 instead of 256. Routing it through `Gemm::hc_down` (gated on `!m.f16_io`, since `lo16` is BF16 only off the FP16
+prompt path - `prompt_f16()` is an AMD rule and false here) is exact (ids identical) but slower:
+
+| up projection | ms |
+|---|---|
+| cuBLAS | 115-117 |
+| same tile kernel | 160-161 |
+
+cuBLAS already runs this shape at 3.3 TFLOP/s (38% of fp32 peak) - the down shape was the one it handled badly (23%).
+So the `hc_down` result does not transfer to its transpose, and the up keeps its GEMM.
