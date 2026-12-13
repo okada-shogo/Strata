@@ -373,3 +373,28 @@ The share fraction sweep confirms there is nothing to tune there: router stays 1
 
 **Lesson, for the second time this session:** a phase name is not a measurement. Splitting a mark is only as good as
 reading where the code puts the work under that mark.
+
+## Is 875-900 tok/s the hardware limit? Measured, no - but the gap is kernel engineering, not a switch
+
+`tools/dp4a_probe.cu` (new, `nvcc -O3 -arch=sm_61 -o dp4a_probe tools/dp4a_probe.cu`) measures the three numbers that
+settle this, on the GTX 1080, `2300 x 2048 -> 8192` (the gdn qkv shape):
+
+| what | TMAC/s | of the card's 17.75 |
+|---|---|---|
+| register-only `__dp4a` loop (no memory in the loop) | **15.2 - 16.6** | 86 - 93 % |
+| llama.cpp MMQ, dense Q4_K, in the engine | **5.58** | 31 % |
+| `dp4a_probe` tiled GEMM, first cut (128x64, 4x8, no prefetch) | 1.68 | 9.4 % |
+| `dp4a_probe` tiled GEMM, 128x128, 8x8, register double buffer | **3.57** | 20 % |
+
+Both probe kernels are exact (8 sampled outputs bit-equal to a host reference).
+
+So the card does **15-16 TMAC/s** of int8 and the engine's dense path runs at 5.58 = about **a third** of it. That is not a
+hardware limit. It is also not a switch: my own best-structured GEMM reaches 3.57 and is still **1.6x slower than the
+MMQ it would replace** - which is precisely why every hand-written kernel this session lost (the IQ1_S prototype at
+1.07 TMAC/s, the two router tiles at 107 and 115 ms against cuBLAS's 105).
+
+What beating it would need, stated honestly: shared-memory swizzling (the 8-row-per-thread access pattern collides 4
+ways on the banks for any row stride that stays 16-byte aligned), higher occupancy than 8x8 blocking allows, and a Q4_K
+unpack that costs less than the fp32 widening it replaces. That is a real kernel project with a measured ceiling of
+5.58 -> ~10 TMAC/s (dense 544 ms -> ~300, experts 729 -> ~410, i.e. below 2300 ms and over 1000 tok/s), and the two
+attempts here are evidence about the difficulty, not about the ceiling.
