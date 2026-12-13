@@ -15,6 +15,8 @@
 #include <cfloat>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <cmath>
 
 #if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)
 #define STRATA_PATTN_F16_BUILT 1
@@ -385,6 +387,11 @@ bool qsa_pattn_batch_f16(const float* q, const QsaAttnPools& pools, const int32_
         ps_value_d4_f16_kernel<<<g2, 64, 0, st>>>(pools, sb, scratch, (int) s.n_head_kv, n_chunks,
                                                   attn + (size_t) t0 * s.n_head * HD);
     }
+    {   // STRATA_PATTN_F16_ZERO=1: leave the scratch zeroed. If a later stage reads it without writing first, this
+        // changes the run's output - which says the divergence is that reader, not this kernel.
+        static const bool zero = [] { const char* v = std::getenv("STRATA_PATTN_F16_ZERO"); return v && v[0] == '1'; }();
+        if (zero) cudaMemsetAsync(scratch, 0, (size_t) scratch_floats * sizeof(float), st);
+    }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         static bool warned = false;
@@ -410,8 +417,10 @@ bool qsa_pattn_batch_f16(const float* q, const QsaAttnPools& pools, const int32_
                 cudaMalloc(&d_at, sizeof(int64_t));
             }
             cudaMemcpyAsync(d_mine, attn, n * sizeof(float), cudaMemcpyDeviceToDevice, st);
-            for (int64_t t0 = 0; t0 < n_q; t0 += batch) {
-                const int64_t nb = n_q - t0 < batch ? n_q - t0 : batch;
+            // the ENGINE's own batching (prefill.cpp's attn_batch = 32), not this path's: the comparison must be
+            // against the kernel configuration the run would otherwise use
+            for (int64_t t0 = 0; t0 < n_q; t0 += 32) {
+                const int64_t nb = n_q - t0 < 32 ? n_q - t0 : 32;
                 qsa_decode_attn_batch(q + (size_t) t0 * s.n_head * HD, pools, ids + (size_t) t0 * cap,
                                       steps + (size_t) t0 * kStepCount, cap, s, scratch, attn + (size_t) t0 * s.n_head * HD,
                                       nb, stream);
@@ -428,6 +437,41 @@ bool qsa_pattn_batch_f16(const float* q, const QsaAttnPools& pools, const int32_
             cudaMemcpy(&cnt, d_cnt, sizeof(int), cudaMemcpyDeviceToHost);
             cudaMemcpy(&at, d_at, sizeof(int64_t), cudaMemcpyDeviceToHost);
             const int64_t per_q = (int64_t) s.n_head * HD;
+            // the engine's stream is non-blocking: a legacy-stream D2H copy does not order against it (the first version
+            // of this check read 0 for every layer because of exactly that)
+            (void) cudaStreamSynchronize(st);
+            {   // host-side comparison: no kernel, no race - the one number this check is trusted for
+                static float* h_a = nullptr;
+                static float* h_b = nullptr;
+                static size_t h_cap = 0;
+                if (h_cap < n) {
+                    if (h_a) std::free(h_a);
+                    if (h_b) std::free(h_b);
+                    h_a = (float*) std::malloc(n * sizeof(float));
+                    h_b = (float*) std::malloc(n * sizeof(float));
+                    h_cap = n;
+                }
+                (void) cudaStreamSynchronize(st);
+                cudaMemcpy(h_a, d_mine, n * sizeof(float), cudaMemcpyDeviceToHost);
+                cudaMemcpy(h_b, attn, n * sizeof(float), cudaMemcpyDeviceToHost);
+                float hm = 0.0f;
+                size_t hi = 0;
+                for (size_t i = 0; i < n; ++i) {
+                    const float d = fabsf(h_a[i] - h_b[i]);
+                    if (d > hm) { hm = d; hi = i; }
+                }
+                const int64_t pq = (int64_t) s.n_head * HD;
+                std::fprintf(stderr,
+                             "pattn f16 host check: max |diff| %.9g at %zu (query %lld head %lld dim %lld): mine %.9g decode %.9g\n",
+                             (double) hm, hi, (long long) (hi / pq), (long long) ((hi % pq) / HD), (long long) (hi % HD),
+                             (double) h_a[hi], (double) h_b[hi]);
+            }
+            float a4[4] = {}, b4[4] = {};
+            cudaMemcpy(a4, d_mine, 4 * sizeof(float), cudaMemcpyDeviceToHost);
+            cudaMemcpy(b4, attn, 4 * sizeof(float), cudaMemcpyDeviceToHost);
+            std::fprintf(stderr, "pattn f16 check: first values mine %.9g %.9g %.9g %.9g | decode %.9g %.9g %.9g %.9g\n",
+                         (double) a4[0], (double) a4[1], (double) a4[2], (double) a4[3], (double) b4[0], (double) b4[1],
+                         (double) b4[2], (double) b4[3]);
             std::fprintf(stderr,
                          "pattn f16 check: %lld values, max |diff| %.9g, %d above 1e-5, worst at query %lld head %lld dim %lld\n",
                          (long long) n, (double) mx, cnt, (long long) (at / per_q), (long long) ((at % per_q) / HD),

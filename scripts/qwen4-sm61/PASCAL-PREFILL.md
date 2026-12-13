@@ -317,18 +317,24 @@ Measured, 2300 tokens, chunk/ctx 8192, kFewRows 32, dense MMQ on, `STRATA_PATTN_
 | decode fallback | 314 ms | 818.6-791.7 tok/s |
 | **fp16 kernels** | **242 ms** | **849.3 / 824.5 / 829.5 / 825.4 tok/s** |
 
-Correctness, with `STRATA_PATTN_F16_CHECK=1` (runs `qsa_decode_attn_batch` on the same pools and selection, then
-reports the largest difference over every value):
+Correctness: NOT correct. The first version of the check compared the two kernels with a device reduction and reported
+`max |diff| 0` for every layer; the sample values printed beside it disagreed, and a host-side comparison (no kernel,
+no race) gave the real numbers:
 
 ```
-pattn f16 check: 3137536 values, max |diff| 0, 0 above 1e-5     -- 10 of 10 QSA layers, 767 and 2300 tokens
+pattn f16 host check: max |diff| 3.00025439 at 2460669 (query 600 head 11 dim 253): mine -0.1218 decode -3.1221
+pattn f16 host check: max |diff| 5.96832848 at 2048686 (query 500 head 2 dim 174):  mine  0.6879 decode  6.6562
+pattn f16 host check: max |diff| 9.20916367 at 48560   (query 11 head 13 dim 176):  mine  9.5791 decode  0.3699
+pattn f16 host check: max |diff| 12.5416746 at 24723   (query 6  head 0  dim 147):  mine -2.9655 decode -15.5072
 ```
 
-So the attention values are identical **when both run with the same query batch** (the check calls the decode kernel
-with this path's batch, 96). But the model's greedy continuation still changes, and the reason is a property of the
-reference: `qsa_decode_attn_batch`'s own answer depends on how many queries one call carries. Pinning this path to the
-engine's batch (32) does not restore agreement - and costs 191 ms (433 ms), so it is not a fix.
+So the fp16 kernels are wrong in places (large errors, scattered over query/head/dim - a staging or masking bug), the
+greedy divergence was real evidence all along, and **849.3 tok/s is withdrawn**: it was measured on wrong attention.
+The verified prefill figure stays **818.6 tok/s** (fp16 KV, dense MMQ on, decode fallback for attention).
 
-Until that batch dependence is understood this stays behind `STRATA_PATTN_SM60` (off by default) and is not a verified
-number. The int8 form of the same kernels is bit-exact and measures 181 ms, but needs `--kv int8`, which changes what
-is cached.
+Two lessons recorded here: a device-side comparison that can race a non-blocking stream reported a clean zero for a
+kernel that was visibly wrong, so the number that decides correctness is now computed on the host; and "identical
+values" must be checked by printing samples beside the reduction, never by the reduction alone.
+
+The int8 form of the same kernels is bit-exact and measures 181 ms, but needs `--kv int8`, which changes what is
+cached.

@@ -419,7 +419,9 @@ bool qsa_pattn_batch(const float* q, const QsaAttnPools& pools, const int32_t* i
                      void* stream) {
     if (!sm6x_device()) return false;
     // fp16 K/V (k_pool / v_pool, no int8 codes): the f16 pair of kernels in qsa_pattn_f16.cu, same scratch layout
-    if (pools.k_q == nullptr && pools.v_q == nullptr && pools.k_pool != nullptr && pools.v_pool != nullptr)
+    // the prompt only (prefill.cpp's chunks): the speculative verify windows call this too, with a handful of
+    // queries and a per-step selection, and those keep the decode kernel until this path is checked there as well
+    if (n_q >= 32 && pools.k_q == nullptr && pools.v_q == nullptr && pools.k_pool != nullptr && pools.v_pool != nullptr)
         return qsa_pattn_batch_f16(q, pools, ids, steps, cap, s, scratch, scratch_floats, attn, n_q, stream);
     return qsa_pattn_batch_any_arch(q, pools, ids, steps, cap, s, scratch, scratch_floats, attn, n_q, stream);
 }
