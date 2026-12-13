@@ -1061,65 +1061,78 @@ bool Gemm::hc_inject(const uint16_t* X, int64_t ldx, const uint16_t* W, float* Y
 // The hyper-connection down projection: Y[T x N] = X[T x K] . W[N x K]^T, both BF16, fp32 out. cuBLAS runs the
 // widened SGEMM at 2.09 TFLOP/s (23% of this card's fp32 peak) because N = 256 is narrow; here a block owns a 64 x 64
 // output tile and the 8192-deep reduction is tiled 32 at a time through shared memory, 4 x 4 outputs a thread.
-constexpr int HC_BM = 64, HC_BN = 64, HC_BK = 32;
-// `x_lo` is the BF16X2 low part (bf16_proj runs it as a second product with beta = 1); both parts share the weight, so
-// one tile pass loads B once and takes two FMAs an element - the same two products, in the same order, as the two
-// cuBLAS calls it replaces.
+constexpr int HC_BM = 128, HC_BN = 64, HC_BK = 32;
+// 128 x 64 outputs a block, 8 x 4 a thread (32 accumulators), K stepped 32 at a time. `x_lo` is the BF16X2 low part:
+// it is added to the high part in shared memory, so the inner loop is one FMA an element instead of two.
 __global__ void __launch_bounds__(256) hc_down_kernel(const uint16_t* __restrict__ x, const uint16_t* __restrict__ x_lo,
                                                       int64_t ldx, const uint16_t* __restrict__ w, float* __restrict__ y,
                                                       int64_t T, int64_t N, int64_t K, int64_t ldy) {
     __shared__ float As[HC_BM][HC_BK + 1];
-    __shared__ float Al[HC_BM][HC_BK + 1];
     __shared__ float Bs[HC_BN][HC_BK + 1];
-    const int tx = threadIdx.x % 16, ty = threadIdx.x / 16;
+    const int tx = threadIdx.x % 16, ty = threadIdx.x / 16;   // 16 x 16 threads
     const int64_t row0 = (int64_t) blockIdx.y * HC_BM, col0 = (int64_t) blockIdx.x * HC_BN;
-    float acc[4][4];
+    float acc[8][4];
 #pragma unroll
-    for (int i = 0; i < 4; ++i)
+    for (int i = 0; i < 8; ++i)
 #pragma unroll
         for (int j = 0; j < 4; ++j) acc[i][j] = 0.0f;
-    const int idx = threadIdx.x * 8;      // 256 threads x 8 = the 64 x 32 tile
-    const int rr = idx / HC_BK, kk = idx % HC_BK;
-    const int64_t gr = row0 + rr, gc = col0 + rr;
+    // A: 128 rows x 32 k = 4096 halves, 256 threads x 16 (two 16-byte loads); B: 64 x 32 = 2048, 8 a thread
+    const int ai = threadIdx.x * 16;
+    const int ar = ai / HC_BK, ak = ai % HC_BK;
+    const int bi = threadIdx.x * 8;
+    const int br = bi / HC_BK, bk = bi % HC_BK;
+    const int64_t gr = row0 + ar, gc = col0 + br;
     const bool a_ok = gr < T, b_ok = gc < N;
     const uint16_t* asrc = a_ok ? x + gr * ldx : nullptr;
     const uint16_t* lsrc = (a_ok && x_lo != nullptr) ? x_lo + gr * ldx : nullptr;
     const uint16_t* bsrc = b_ok ? w + gc * K : nullptr;
     for (int64_t k0 = 0; k0 + HC_BK <= K; k0 += HC_BK) {
         if (asrc != nullptr) {
-            const uint16_t* p = asrc + k0 + kk;
-            const uint16_t* q = lsrc != nullptr ? lsrc + k0 + kk : nullptr;
-            for (int i = 0; i < 8; ++i) {
-                As[rr][kk + i] = __uint_as_float((uint32_t) p[i] << 16);
-                Al[rr][kk + i] = q != nullptr ? __uint_as_float((uint32_t) q[i] << 16) : 0.0f;
+            const uint4 v0 = *reinterpret_cast<const uint4*>(asrc + k0 + ak);
+            const uint4 v1 = *reinterpret_cast<const uint4*>(asrc + k0 + ak + 8);
+            const uint16_t* h0 = reinterpret_cast<const uint16_t*>(&v0);
+            const uint16_t* h1 = reinterpret_cast<const uint16_t*>(&v1);
+            if (lsrc != nullptr) {
+                const uint4 u0 = *reinterpret_cast<const uint4*>(lsrc + k0 + ak);
+                const uint4 u1 = *reinterpret_cast<const uint4*>(lsrc + k0 + ak + 8);
+                const uint16_t* l0 = reinterpret_cast<const uint16_t*>(&u0);
+                const uint16_t* l1 = reinterpret_cast<const uint16_t*>(&u1);
+                for (int i = 0; i < 8; ++i)
+                    As[ar][ak + i] = __uint_as_float((uint32_t) h0[i] << 16) + __uint_as_float((uint32_t) l0[i] << 16);
+                for (int i = 0; i < 8; ++i)
+                    As[ar][ak + 8 + i] = __uint_as_float((uint32_t) h1[i] << 16) + __uint_as_float((uint32_t) l1[i] << 16);
+            } else {
+                for (int i = 0; i < 8; ++i) As[ar][ak + i] = __uint_as_float((uint32_t) h0[i] << 16);
+                for (int i = 0; i < 8; ++i) As[ar][ak + 8 + i] = __uint_as_float((uint32_t) h1[i] << 16);
             }
         } else {
-            for (int i = 0; i < 8; ++i) { As[rr][kk + i] = 0.0f; Al[rr][kk + i] = 0.0f; }
+            for (int i = 0; i < 16; ++i) As[ar][ak + i] = 0.0f;
         }
         if (bsrc != nullptr) {
-            const uint16_t* p = bsrc + k0 + kk;
-            for (int i = 0; i < 8; ++i) Bs[rr][kk + i] = __uint_as_float((uint32_t) p[i] << 16);
+            const uint4 v = *reinterpret_cast<const uint4*>(bsrc + k0 + bk);
+            const uint16_t* hv = reinterpret_cast<const uint16_t*>(&v);
+            for (int i = 0; i < 8; ++i) Bs[br][bk + i] = __uint_as_float((uint32_t) hv[i] << 16);
         } else {
-            for (int i = 0; i < 8; ++i) Bs[rr][kk + i] = 0.0f;
+            for (int i = 0; i < 8; ++i) Bs[br][bk + i] = 0.0f;
         }
         __syncthreads();
 #pragma unroll
         for (int kx = 0; kx < HC_BK; ++kx) {
-            float a[4], l[4], b[4];
+            float a[8], b[4];
 #pragma unroll
-            for (int i = 0; i < 4; ++i) { a[i] = As[ty * 4 + i][kx]; l[i] = Al[ty * 4 + i][kx]; }
+            for (int i = 0; i < 8; ++i) a[i] = As[ty * 8 + i][kx];
 #pragma unroll
             for (int j = 0; j < 4; ++j) b[j] = Bs[tx * 4 + j][kx];
 #pragma unroll
-            for (int i = 0; i < 4; ++i)
+            for (int i = 0; i < 8; ++i)
 #pragma unroll
-                for (int j = 0; j < 4; ++j) acc[i][j] = fmaf(l[i], b[j], fmaf(a[i], b[j], acc[i][j]));
+                for (int j = 0; j < 4; ++j) acc[i][j] = fmaf(a[i], b[j], acc[i][j]);
         }
         __syncthreads();
     }
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const int64_t r = row0 + ty * 4 + i;
+    for (int i = 0; i < 8; ++i) {
+        const int64_t r = row0 + ty * 8 + i;
         if (r >= T) continue;
 #pragma unroll
         for (int j = 0; j < 4; ++j) {

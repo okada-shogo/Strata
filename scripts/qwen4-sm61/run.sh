@@ -22,6 +22,9 @@ export STRATA_PATTN_SM60=1
 # The hyper-connection inject as a purpose-built bf16 GEMV (Gemm::hc_inject): cuBLAS runs that N=4 product at
 # 17 GB/s; the kernel does 90 -> 44 ms with the same output ids.
 export STRATA_HC_INJECT_KERNEL=1
+# The tiled NT GEMM for the down projection (Gemm::hc_down, 128x64 tile, 8x4 a thread, BF16x2 folded in
+# smem so the inner loop is one FMA): 184 -> 157 ms, ids identical.
+export STRATA_HC_DOWN_KERNEL=1
 
 # A native (IQ) pack is refused unless --native, --spec >= 2, --expert-profile and --prefill are given.
 exec "$B" --pack "$PACK" \

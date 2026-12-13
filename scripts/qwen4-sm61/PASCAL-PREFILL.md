@@ -388,3 +388,24 @@ row a block stays.
 Two attempts before this one, both measured and both rejected: folding the inject rows onto the down projection's N
 (one 8192x260 GEMM) removed the inject entirely but pushed the down stage 184 -> 261 ms at N=260 and 270 ms at N=288,
 because cuBLAS's SGEMM loses its fast tile at those widths - a net 10 ms loss, reverted with the numbers recorded.
+
+## Hyper-connection down: a tiled NT GEMM beats cuBLAS here (184 -> 157 ms)
+
+`Gemm::hc_down` replaces the widened-SGEMM pair for `lo = xn16 . wd` ([T x 8192] x [256 x 8192], both BF16, fp32 out).
+It took three measured steps:
+
+| version | down+silu | prefill |
+|---|---|---|
+| cuBLAS (widened SGEMM, two products) | 184 ms | 842-852 tok/s |
+| 64x64 tile, 4x4 a thread, scalar loads, 2 FMAs | 336 ms | 806-790 |
+| + uint4 staging | 300 ms | - |
+| + BF16x2 hi/lo folded in shared memory (one FMA) | 226 ms | 836-838 |
+| **+ 128x64 tile, 8x4 a thread** | **157 ms** | **842-860** |
+
+Five runs of the final version: 859.5 / 854.2 / 855.2 / 842.0 / 854.5, `down+silu` 157 ms in every one, output ids
+identical (`653 357 22 22 15 16401 ...`). The stage is 27 ms faster than cuBLAS; the whole-prompt gain is ~6 tok/s
+because the stage is 6% of the timeline.
+
+What made the difference: 16-byte staging loads (the row starts are provably 16-byte aligned), folding the BF16x2 low
+part into the high part in shared memory so the inner loop is one FMA an element instead of two, and giving each thread
+8x4 outputs so each shared-memory read feeds eight FMAs instead of four.
