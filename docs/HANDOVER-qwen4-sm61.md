@@ -279,3 +279,22 @@ one early batch report two "winners" that evaporated under A/B.
 **Rejected:** `COPY_WAIT_DEDUPE` (-10), `GROUP_COPY` (-26), every context/reserve/chunk/KV-residency variant (852.9-856.1,
 noise), `STAGED_FO`, `FEWROWS=0`, `HC_REQ8`, `STREAM_MIN`, and the stager/ring/routed-stream/resident-sort knobs (within
 noise). Verified prefill is now **865-869 tok/s** at 2300 tokens.
+
+## The router GEMM: closed by measurement (105 ms, at or below both hand-written tilings)
+
+The router projection (`T x 2048 -> 256` experts, 40 layers = 96 GFLOP) is 105 ms at 0.9 TFLOP/s, and the three-way
+timing split shows the rest of the stage is free (`route+readback 1 ms`, `shared expert 0 ms` - the shared expert is fully
+overlapped by `defer_shared`).
+
+Two hand-written tilings were tried, both beat by cuBLAS:
+
+| kernel | tile | router gemm | prefill |
+|---|---|---|---|
+| cuBLAS (widened SGEMM) | - | 105 ms | 880.47 / 878.50 |
+| `Gemm::hc_down` (K=8192 recipe) | 128x64 | 107 ms | 877.92 / 876.30 |
+| `Gemm::hc_router` (this shape) | 64x64 | **115 ms** | 871.54 / 872.05 |
+
+ids identical in all arms. So the shape is **reuse-limited, not occupancy-limited**: doubling the block count (36x4 = 144
+against 18x4 = 72) made it worse, and the deeper-reduction kernel that won at K=8192 (2.45 TFLOP/s against cuBLAS's 2.09)
+falls to the same 0.9 floor here because a quarter of the K depth leaves a quarter of the reuse per tile. Both kernels were
+dropped; this is the fourth expert-shaped optimisation to die on measurement.
