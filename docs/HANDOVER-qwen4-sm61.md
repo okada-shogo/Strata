@@ -120,6 +120,78 @@ sub-block iqs (32 values, 8 per 256-value block):
 That is the whole decode: no scales array, one 3-bit scale and a sign bit per 32 values, the 8-bit grid index in
 `qs` with 3 more bits (and the sign) in `qh`.
 
+**VALIDATED** (`tools/iq1s_validator.cu`, build and run: `nvcc -O2 -arch=sm_61 -o iq1s_validator
+tools/iq1s_validator.cu && ./iq1s_validator`):
+
+```
+iq1s validator: 2000 blocks x 8 sub-blocks, worst ABSOLUTE diff (integer part) = 0.000e+00
+PASS: nibble/byte mapping identical to the tree's decoder
+```
+
+The tree's `vec_dot_iq1_s_q8_1` and an independently written integer reference agree exactly over 2,000 random blocks x 8
+sub-blocks. Two harness bugs had to be fixed first, and both would have produced a silently wrong kernel: comparing a
+float reference against an integer decoder (rounding noise, no signal), and passing ONE `block_q8_1` where the decoder
+indexes EIGHT (`bq8_1[iqs]`, one per 32-value sub-block) - which read out of bounds and disagreed by ~1e3.
+
+With that gate passing, the IQ1_S group GEMM is licensed to start, and its bar is measured: gemm gate/up below 489 ms
+and gemm down below 237 ms at 2300 tokens, ids identical.
+
+## What is left, and why it is a different kind of work
+
+| block | ms | why it is hard |
+|---|---|---|
+| expert gate/up + down | 489 + 237 | llama.cpp's IQ1_S/IQ2_XXS dp4a MMQ. Beating it needs a quantised group GEMM: IQ1_S dequant tables, per-expert bounds, q8_1 activation quantisation, the gather layout. Days, and the only block big enough to close the gap alone. |
+| expert gather | 129 | the price of 16-expert grouping; the no-gather mode measured slower |
+| gdn | 310 | already MMQ on Q4_K |
+| hc write / mix | 109 / 60 | elementwise, ~220 GB/s of a ~300 GB/s card — near the memory limit |
+| hc up | 117 | cuBLAS at 38 % of fp32 peak; a handmade kernel measured 160 |
+| router | 113 | small GEMM |
+
+The gap is ~365 ms (2300 ms wall for 1000 tok/s vs 2665 ms now). The only measured path to it is the IQ1_S group GEMM;
+everything else on the board is within ~20 % of its hardware limit.
+
+**The expert GEMMs are compute-bound, so that project is justified by measurement.** Doubling the prompt (2300 -> 4600
+tokens) takes gemm gate/up 490 -> 867 ms (1.77x) and gemm down 237 -> 446 ms (1.88x) while the gather only goes
+129 -> 163 ms (1.26x): the products scale with the work, the grouping overhead does not. The bar a replacement must beat
+at 2300 tokens is gate/up 490 ms and down 237 ms. (A longer prompt already measures 872.3 tok/s, 11 more than at 2300,
+because the gather amortises.)
+
+## Reproduction
+
+```sh
+# on the testbench (~/strata-src = this branch, build-mmq)
+B=~/strata-src/build-mmq/strata PACK=~/pack-iq1s TRUNK=~/qwen4-iq1s-trunk40.gguf \
+  PLE=~/bench/models/qwen4-iq1s/Qwen4-35B-A3B-UD-IQ1_S-00002-of-00002.gguf \
+  scripts/qwen4-sm61/run.sh --max-new 64
+```
+
+## IQ1_S block format (confirmed from the tree, for the expert-GEMM project)
+
+The grid table is **already shared** - `GGML_TABLE_BEGIN(uint32_t, iq1s_grid_gpu, NGRID_IQ1S)` in
+`engine/third_party/strata-ggml/ggml/src/ggml-common.h` (2048 entries, a `static const __device__` array under CUDA),
+so nothing has to be extracted; the table and the block structs come with that header.
+
+```
+block_iq1_s { ggml_half d; uint8_t qs[32]; uint16_t qh[8]; }        // 50 bytes
+static_assert(sizeof(block_iq1_s) == sizeof(ggml_half) + QK_K/8 + QK_K/16);
+
+get_int_b2(x, i) = x16[2i] | (x16[2i+1] << 16)                     // 4 bytes: the qs bytes of one sub-block
+
+sub-block iqs (32 values, 8 per 256-value block):
+  qs32 = get_int_b2(bq->qs, iqs);  qh = bq->qh[iqs];
+  for l0 in {0,2,4,6}:
+     grid = iq1s_grid_gpu[ qs32.byte[l0/2] | (((qh >> (3*(l0/2))) & 7) << 8) ]     // 2048-entry index
+     low  4 nibbles -> dp4a against y[0..3]
+     high 4 nibbles -> dp4a against y[4..7]
+  delta = (qh & 0x8000) ? -(1 + IQ1S_DELTA) : -(1 - IQ1S_DELTA)
+  sc    = 2*((qh >> 12) & 7) + 1
+  val_i = d * sc * (nibble_i + delta)
+  dot   = d * sc * (sumi + delta * sumy)      // sumi = sum nibble*y, sumy = sum y
+```
+
+That is the whole decode: no scales array, one 3-bit scale and a sign bit per 32 values, the 8-bit grid index in
+`qs` with 3 more bits (and the sign) in `qh`.
+
 **But it is NOT validated yet**, and the validator has localised why to the harness rather than the format: A standalone validator was written (`nvcc -arch=sm_61`, the table extracted verbatim
 from `ggml-common.h`, 2000 random blocks x 8 sub-blocks): the tree's dp4a decoder and a hand-written integer reference
 that unpacks the same indices disagree - the integer parts differ by up to ~1e3 on sums of magnitude ~2e3, so it is a
