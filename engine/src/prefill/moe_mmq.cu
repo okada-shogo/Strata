@@ -368,6 +368,28 @@ void Context::run(const Product& p, void* stream) {
     }
 #endif
     const ggml_type t = (ggml_type) p.type;
+    {   // STRATA_MMQ_GEOMETRY=1: the first products' geometry and the widest J tile this card's smem allows for it
+        static const bool geo = [] { const char* v = std::getenv("STRATA_MMQ_GEOMETRY"); return v != nullptr && v[0] == '1'; }();
+        if (geo) {
+            static int n_printed = 0;
+            if (n_printed < 200 && (p.type == 19 || p.type == 16 || n_printed < 3)) {
+                ++n_printed;
+                int dev = 0;
+                if (cudaGetDevice(&dev) != cudaSuccess) dev = 0;
+                const ggml_cuda_device_info& info = ggml_cuda_info();
+                const int cc = info.devices[dev].cc;
+                const size_t smpbo = info.devices[dev].smpbo;
+                int jmax = 0;
+                for (int J = 8; J <= kMmqTileColsMax; J += kMmqTileColsStep) {
+                    const ggml_cuda_mmq_config c = ggml_cuda_mmq_get_config(t, J, p.w_rows % 128 != 0, cc);
+                    if (c.type == GGML_TYPE_COUNT || mmq_get_nbytes_shared(c, cc) > smpbo) continue;
+                    jmax = J;
+                }
+                std::fprintf(stderr, "mmq geometry: type %d rows %lld cols %lld n %d max_rows %lld -> widest J %d (cc %d, smem %zu)\n",
+                             (int) t, (long long) p.w_rows, (long long) p.w_cols, p.n, (long long) p.max_rows, jmax, cc, smpbo);
+            }
+        }
+    }
     const int64_t qk = type_blck((int) t), bpr = p.w_cols / qk;
     const mmq_args a = {(const char*) p.w, t, (const int*) p.xq, p.ids, p.bounds, p.dst, p.y_scale,
                         p.w_cols, p.w_rows, p.total_rows, bpr, p.total_rows, p.ld_dst,
