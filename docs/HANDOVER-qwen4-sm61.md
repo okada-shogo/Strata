@@ -344,32 +344,32 @@ Conclusion for this card, measured rather than argued: the engine reaches 875-88
 (~88 % of 1000). The residual is the expert GEMMs (732 ms at llama.cpp MMQ's own limit) plus PCIe latency for the
 streamed experts (129 ms); neither has a lever left that was not measured and rejected.
 
-## CORRECTION: the router's 105 ms is not the GEMM - it is the CPU share stalling the stream
+## CORRECTION: the router's 105 ms is 19 ms of GEMM + 86 ms of the SHARED EXPERT, not a stall
 
-Two sections above say "the router's 106 ms IS the GEMM". Measured on 2026-12-14, that is wrong.
+Two sections above say "the router's 106 ms IS the GEMM". That is wrong, and so is a later note in this file that blamed
+a CPU-share stall: the phase is deliberately **router + shared expert**, and the source says so at prefill.cpp:6729 -
 
-An event pair around each of the 40 router calls, drained and timed on the device, reads **0.465-0.510 ms a layer**
-(p50 0.476, 19 ms for the prompt). `gemm_bf16_parity --bench` on the same shape (`T 2300, N 256, K 2048`, model not
-loaded) reads 525 us. So the product is fine and the mark's remaining **86 ms is stream idle charged to that phase**.
+```c
+if (defer_shared) {
+    pt.mark(kPfRouter, cs);   // keep the existing router+shared timing attribution
+    if (!shared_expert()) return false;
+    pt.mark(kPfHostGroup, cs);
+}
+```
 
-The phase-by-phase difference with the CPU share off names the cause:
+Measured, per layer, with an event pair around the router call alone (drained, on the device): **0.465-0.510 ms**, i.e.
+19 ms for 40 layers - and `gemm_bf16_parity --bench` on the same shape (T 2300, N 256, K 2048, model unloaded) reads
+525 us, so the product matches. The other 86 ms in the mark is `shared_expert()`: 2.9e11 MAC (gate+up+down at
+512 x 2048, 40 layers) in 85 ms, which is ~6.8 TFLOP/s of FP32 - **76 % of the card's fp32 peak**, i.e. that block is
+near its floor, not a lever.
 
-| phase | share on | share off | delta |
-|---|---|---|---|
-| gemm gate/up | 490 | 542 | -52 |
-| gemm down | 239 | 266 | -27 |
-| dequant | 130 | 143 | -13 |
-| **router gemm** | **105** | **19** | **+86** |
-| **wait copy** | **55** | **7** | **+48** |
-| **shared expert** | **0** | **85** | **-85** |
-| gdn | 313 | 335 | -22 |
-| total | 2491 | 2563 | -72 |
+The share on/off difference is a *code path* difference, not a stall: with the share off, `stream_all` is true, so
+`defer_shared` is false, the shared expert runs in its own phase (85 ms) and the router phase shows only the 19 ms GEMM.
+Same work either way. The only real cost of the share is `wait copy` 55 -> 7 ms (the CPU competes with the stager), paid
+for by 114 ms of expert work it removes - a genuine **net -72 ms / +38 tok/s**.
 
-`cpu_fut.get()` (prefill.cpp:8583) blocks the prefill thread until the CPU experts of that layer are done; the stream
-drains while it waits, and the idle is charged to the next phases that get marked. The share is still a net win
-(+38 tok/s), because it removes 92 ms of expert work and hides the shared expert entirely, but it pays 134 ms of stall
-to do it. Removing the stall without losing the overlap would put the prompt at ~2357 ms (**~976 tok/s**).
+The share fraction sweep confirms there is nothing to tune there: router stays 105-106 ms at
+`STRATA_PREFILL_CPU_SHARE` 0.15 / 0.25 / 0.35 / 0.45 (871.93 / 875.59 / 878.37 / 875.77 against base 877.78 / 873.17).
 
-Two hypotheses were killed by measurement on the way, both worth not repeating: the `grow()` tile walk does **not**
-shrink at this VRAM headroom (`STRATA_BF16_FIT_INFO` prints `fits at w_rows 256 x_rows 2300 of 256 x 2300`), and the
-operands are device memory (`cudaPointerGetAttributes`: type 2), not the mapped host.
+**Lesson, for the second time this session:** a phase name is not a measurement. Splitting a mark is only as good as
+reading where the code puts the work under that mark.
