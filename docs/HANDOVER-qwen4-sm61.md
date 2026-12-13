@@ -201,3 +201,46 @@ exactly 128 (= 32 x 4) for every sub-block while the tree's varies, so the harne
 what `get_int_b4(bq8_1[iqs].qs, ...)` reads. Fix the harness struct against `ggml-common.h`'s `block_q8_1` first - the
 IQ1_S side may well be correct. A validator only has to compare `dot` against a float reference that
 builds `val_i` and multiplies - the same arithmetic, so a nibble-order or byte-order error shows up immediately.
+
+## The IQ1_S expert-GEMM route: measured, and NOT closed
+
+Two tools, both committed and self-contained (`nvcc -arch=sm_61`, no engine build):
+
+- **`tools/iq1s_validator.cu`** - the tree's `vec_dot_iq1_s_q8_1` against an independent integer reference, 2000 random
+  blocks x 8 sub-blocks: **max absolute diff 0** (`PASS`). The block decode is understood byte for byte. Two harness bugs
+  had to be fixed first, both of the kind that produce a silently wrong kernel: a float reference against an exact-integer
+  decoder, and passing one `block_q8_1` where the decoder indexes eight.
+- **`tools/iq1s_proto.cu`** - the rate probe, same work (1024 rows x 64 tokens x 8192 = 10.74 GMAC):
+
+| kernel | time | rate |
+|---|---|---|
+| naive, a thread an output | 55.6-66.8 ms | 179-193 GMAC/s |
+| tiled, 32 rows x 8 tokens a block, weights + q8_1 staged in shared memory | 9.5-10.1 ms | **1067-1126 GMAC/s** (5.8-6.0x) |
+
+**The bar, and why the earlier "closed" verdict was wrong.** gate/up MACs = T x layers x E x (8192 x 1024), and E (experts
+routed per token) was never measured - it was assumed:
+
+```
+E = 8:  6.2 TMAC in 489 ms -> 12.6 TMAC/s  (71% of the 1080's ~17.7 dp4a peak - implausibly high)
+E = 4:  3.1 TMAC           ->  6.3 TMAC/s  (36% of peak - plausible)
+```
+
+So the bar is 6-13 TMAC/s and the tiled probe is 3-12x short. The remaining levers (8x4 register blocking through uint4
+loads, double buffering) are worth 2-4x, which lands in range only at the low end of that bar. **Measure E from a run
+before closing this route either way** - the engine prints the routed expert counts.
+
+## Second-opinion review, ranked by gain per effort
+
+1. **Router + gather, 242 ms, is staging latency rather than arithmetic** (`kPfRouter` -> `kPfGather`): the router GEMM is
+   2.4 GFLOP in 113 ms = 21 GFLOP/s, far too slow for a GEMM, and the `dequant 129` mark sits immediately after
+   `wait_copied` - it is the expert-upload wait. Suggested: async D2H of the routing ids with a two-deep ring so layer
+   l's grouping overlaps layer l's gate/up. Estimated 60-100 ms, no numerics risk.
+2. **A larger quant** (IQ2_S / IQ3_XXS / Q2_K_XL exist in the same HF repo): repack and one ids check, ~180 ms expected if
+   the early 25% advantage on the expert path holds. Watch the `experts: N in VRAM` line - a larger quant can raise the
+   streamed fraction, which feeds item 1.
+3. **gdn 310 ms** (~10 ms a layer): count launches per layer; fusing the qkv and gate calls into one N-doubled launch is
+   cheap. Estimated 30-50 ms.
+4. Reuse `Gemm::hc_down` on the router GEMM if item 1 shows the GEMM matters after all.
+
+Do not touch: `hc write`/`hc mix` (already ~220 GB/s of a ~300 GB/s card), the expert tiles (widest J everywhere), or
+`STRATA_MMQ_DIRECT` (measured slower).
