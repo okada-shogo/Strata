@@ -261,3 +261,21 @@ The larger quant does what was hoped on the arithmetic - gate/up 66 ms faster, g
 more experts, and that costs more than the GEMM saved. **The binding constraint at this point is expert streaming, not the
 expert GEMM.** Any further work should attack the staging path (async routing readback with a ring so a layer's grouping
 overlaps its gate/up, and residency), not the product.
+
+## Shotgun sweep: 29 arms, one real winner (855 -> 868 tok/s)
+
+Every arm was run against a `base` measured in the same batch (twice), because this engine's adaptive expert tier settles
+differently run to run - `experts streamed` moved between 2,924 and 3,817 across batches with identical flags, which made
+one early batch report two "winners" that evaporated under A/B.
+
+**Accepted (in `run.sh`, 2 runs each, ids identical):**
+
+| arm | prefill | vs base |
+|---|---|---|
+| base | 855.08 / 854.87 | - |
+| `STRATA_PF_FUSE_COMBINE_WRITE=1` | 865.77 / 865.25 (+10.5) | combine 36-40 ms -> **5 ms**, hc write 109 -> 100 |
+| + `ISSUER=0`, `COPY_EVENT_EVERY=4`, `PF_SG_DOT=1`, `PLE_COMPACT=1` | **868.92 / 867.92** | +13.4 total |
+
+**Rejected:** `COPY_WAIT_DEDUPE` (-10), `GROUP_COPY` (-26), every context/reserve/chunk/KV-residency variant (852.9-856.1,
+noise), `STAGED_FO`, `FEWROWS=0`, `HC_REQ8`, `STREAM_MIN`, and the stager/ring/routed-stream/resident-sort knobs (within
+noise). Verified prefill is now **865-869 tok/s** at 2300 tokens.

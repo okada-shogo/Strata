@@ -28,6 +28,13 @@ export STRATA_HC_DOWN_KERNEL=1
 # Resident experts in GPUOS readiness-tier + row-count order, so each MMQ group's rows are contiguous: gate/up
 # 531 -> 489 ms, down 260 -> 237 ms, prefill 849-853 -> 858-863, ids identical.
 export STRATA_MMQ_TIER_SORT=1
+# Shotgun A/B winners (2 runs each, ids identical): fusing the MoE combine with the hyper-connection write
+# takes combine 36-40 ms -> 5 and hc write 109 -> 100; the four small ones add ~3 more.
+export STRATA_PF_FUSE_COMBINE_WRITE=1
+export STRATA_PREFILL_ISSUER=0
+export STRATA_PREFILL_COPY_EVENT_EVERY=4
+export STRATA_PF_SG_DOT=1
+export STRATA_PLE_COMPACT=1
 
 # A native (IQ) pack is refused unless --native, --spec >= 2, --expert-profile and --prefill are given.
 exec "$B" --pack "$PACK" \

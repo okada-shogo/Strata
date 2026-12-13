@@ -5,7 +5,7 @@ this branch, UD-IQ1_S GGUF, native IQ pack.
 
 | stage | result |
 |---|---|
-| prefill 2300 tokens | **853-863 tok/s** (chunk 8192, kFewRows 32, MMQ dp4a on experts and dense, fp16 prompt attention, HC inject + down kernels, MMQ tier sort; verified output) |
+| prefill 2300 tokens | **865-869 tok/s** (chunk 8192, kFewRows 32, MMQ dp4a on experts and dense, fp16 prompt attention, HC inject + down kernels, MMQ tier sort; verified output) |
 | decode (64 tok) | **73.5-78.1 tok/s** |
 | reference: llama.cpp same card | 576 tok/s prefill @513, 998 @2045, 14.2 decode |
 | expert cache | 8380 resident / 2353 streamed, 0.04 PCIe experts per layer |
