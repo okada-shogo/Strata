@@ -5,13 +5,13 @@ this branch, UD-IQ1_S GGUF, native IQ pack.
 
 | stage | result |
 |---|---|
-| prefill 2300 tokens | **817 tok/s** (chunk 8192, kFewRows 32, MMQ dp4a on experts and dense, verified output) |
+| prefill 2300 tokens | **836-841 tok/s** (chunk 8192, kFewRows 32, MMQ dp4a on experts and dense, fp16 prompt attention, verified output) |
 | decode (64 tok) | **73.5-78.1 tok/s** |
 | reference: llama.cpp same card | 576 tok/s prefill @513, 998 @2045, 14.2 decode |
 | expert cache | 8380 resident / 2353 streamed, 0.04 PCIe experts per layer |
 
-The 817 is with llama.cpp's MMQ prompt kernels restored for both halves (experts 658, dense 817; see
-`PASCAL-PREFILL.md`, "MMQ restored" and "The dense half"): the same binary without them ran 519-521 tok/s.
+These are with llama.cpp's MMQ prompt kernels restored for both halves and the fp16 prompt-attention kernels
+(expert-only 658, +dense 817, +attention 836-841; see `PASCAL-PREFILL.md`): the same binary without them ran 519-521 tok/s.
 
 Sweep (766-token prompt):
 

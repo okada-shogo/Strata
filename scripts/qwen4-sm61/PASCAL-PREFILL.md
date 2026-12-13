@@ -304,6 +304,34 @@ needs ~2300 ms, so the remaining 2x is now hyper-connections + attention + the e
 Reproduction: `scripts/qwen4-sm61/run.sh` sets both variables; a bare engine run needs
 `STRATA_DENSE_MMQ=1 STRATA_MMQ_KQ=1` in the environment.
 
+## fp16 prompt attention: validated, 314 -> 239 ms, prefill 812 -> 841 tok/s
+
+The fast sm_6x prompt kernels (`qsa_pattn.cu`) are int8-only, so an fp16 KV cache fell back to the decode kernel 32
+queries at a time: 314 ms of the timeline. `qsa_pattn_f16.cu` is the same score/value pair with the K rows staged as
+halves and V read as halves (nothing quantized).
+
+Getting it right took a correction. The first version was wrong (one bug: the G==8 branch had been transcribed with the
+G==12 code, writing two heads per lane instead of one, which corrupted half the scores), and the check that should have
+caught it was itself broken (device-side reduction, raced against the engine's non-blocking stream, result buffer never
+written). The number that decides correctness is now computed **on the host** with the sample values printed beside it:
+
+```
+pattn f16 host check: max |diff| 0 at 0 (query 0 head 0 dim 0): mine -0.15222168 decode -0.15222168
+```
+over 3,137,536 values, 10 of 10 QSA layers. End to end, four arms at 2300 tokens produce the same output ids
+(`653 357 22 22 15 16401 24460 24332 ...`):
+
+| arm | attention | prefill |
+|---|---|---|
+| decode fallback, CPU share off | 315 ms | 792.6 |
+| **fp16 kernels, CPU share off** | **241 ms** | **809.4** |
+| decode fallback, default | 315 ms | 812.3 |
+| **fp16 kernels, default** | **242 ms** | **833.0** |
+
+Three repeats of the default configuration: **841.0 / 840.3 / 836.1 tok/s**, attention 239-240 ms, identical output.
+`run.sh` sets `STRATA_PATTN_SM60=1`.
+
+Remaining timeline (2679 -> 2604 ms): experts 938, hyper-connections 557, attention 239, gdn 311, router 113.
 ## fp16 prompt attention: the kernel is written and 133 ms faster, but the reference is batch-dependent
 
 The fast sm_6x prompt kernels (`qsa_pattn.cu`) are int8-only, so an fp16 KV cache fell back to the decode kernel 32

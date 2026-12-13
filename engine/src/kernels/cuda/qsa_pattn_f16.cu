@@ -137,10 +137,10 @@ __device__ __forceinline__ void score_chunk_f16(const float4 (&qa)[G], const flo
             for (int s = 0; s < 4; ++s) r4[s] = r[s] + __shfl_xor_sync(0xffffffffu, r[s + 4], 8);
 #pragma unroll
             for (int s = 0; s < 2; ++s) r2[s] = r4[s] + __shfl_xor_sync(0xffffffffu, r4[s + 2], 4);
-            const float o0 = r2[0] + __shfl_xor_sync(0xffffffffu, r2[1], 2);
-            const float o1 = r2[1] + __shfl_xor_sync(0xffffffffu, r2[0], 2);
-            if (even && vmine) { sp[px_head(0, lane)][c1] = o0 * scale; sp[px_head(1, lane)][c1] = o1 * scale; }
-        } else {
+            const float x = r2[0] + __shfl_xor_sync(0xffffffffu, r2[1], 2);
+            const float score = x + __shfl_xor_sync(0xffffffffu, x, 1);
+            if (even && vmine) sp[px_head(0, lane)][c1] = score * scale;
+        } else if constexpr (G == 12) {
             const bool h2 = (lane & 2) != 0;
             const int hb = px_head(0, lane);
             const int h0 = hb + (h2 ? 2 : 0), h1 = hb + 1;

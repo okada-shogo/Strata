@@ -16,6 +16,9 @@ export STRATA_PF_FEWROWS=1
 # The dense projections (gdn qkv/gate, qsa proj, ssm_out) are Q4_K in a UD pack: dp4a MMQ instead of
 # dequantise-to-FP16 + cuBLAS.  Measured 2300 tok, chunk 8192: 658 -> 817 tok/s, same output ids.
 export STRATA_DENSE_MMQ=1 STRATA_MMQ_KQ=1
+# The sm_6x prompt attention on an fp16 KV cache (qsa_pattn_f16.cu): bit-identical to the decode kernel
+# (host-check max |diff| 0), 314 -> 239 ms. Measured 836-841 tok/s at 2300 tokens.
+export STRATA_PATTN_SM60=1
 
 # A native (IQ) pack is refused unless --native, --spec >= 2, --expert-profile and --prefill are given.
 exec "$B" --pack "$PACK" \
