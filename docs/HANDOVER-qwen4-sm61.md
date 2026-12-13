@@ -92,3 +92,31 @@ B=~/strata-src/build-mmq/strata PACK=~/pack-iq1s TRUNK=~/qwen4-iq1s-trunk40.gguf
   PLE=~/bench/models/qwen4-iq1s/Qwen4-35B-A3B-UD-IQ1_S-00002-of-00002.gguf \
   scripts/qwen4-sm61/run.sh --max-new 64
 ```
+
+## IQ1_S block format (confirmed from the tree, for the expert-GEMM project)
+
+The grid table is **already shared** - `GGML_TABLE_BEGIN(uint32_t, iq1s_grid_gpu, NGRID_IQ1S)` in
+`engine/third_party/strata-ggml/ggml/src/ggml-common.h` (2048 entries, a `static const __device__` array under CUDA),
+so nothing has to be extracted; the table and the block structs come with that header.
+
+```
+block_iq1_s { ggml_half d; uint8_t qs[32]; uint16_t qh[8]; }        // 50 bytes
+static_assert(sizeof(block_iq1_s) == sizeof(ggml_half) + QK_K/8 + QK_K/16);
+
+get_int_b2(x, i) = x16[2i] | (x16[2i+1] << 16)                     // 4 bytes: the qs bytes of one sub-block
+
+sub-block iqs (32 values, 8 per 256-value block):
+  qs32 = get_int_b2(bq->qs, iqs);  qh = bq->qh[iqs];
+  for l0 in {0,2,4,6}:
+     grid = iq1s_grid_gpu[ qs32.byte[l0/2] | (((qh >> (3*(l0/2))) & 7) << 8) ]     // 2048-entry index
+     low  4 nibbles -> dp4a against y[0..3]
+     high 4 nibbles -> dp4a against y[4..7]
+  delta = (qh & 0x8000) ? -(1 + IQ1S_DELTA) : -(1 - IQ1S_DELTA)
+  sc    = 2*((qh >> 12) & 7) + 1
+  val_i = d * sc * (nibble_i + delta)
+  dot   = d * sc * (sumi + delta * sumy)      // sumi = sum nibble*y, sumy = sum y
+```
+
+That is the whole decode: no scales array, one 3-bit scale and a sign bit per 32 values, the 8-bit grid index in
+`qs` with 3 more bits (and the sign) in `qh`. A validator only has to compare `dot` against a float reference that
+builds `val_i` and multiplies - the same arithmetic, so a nibble-order or byte-order error shows up immediately.
