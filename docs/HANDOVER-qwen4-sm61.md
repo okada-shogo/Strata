@@ -509,3 +509,30 @@ wrong, so either the activation quantisation or the nibble/scale decode is incor
 The branch is removed from `native_proj` with this measurement in its place; `Gemm::dense_i8` and the templated
 `hc_i8_gemm_kernel<true>` stay as the tools a future attempt would start from. The probe's 6.83 TMAC/s remains a real
 rate for *codes already in memory* - what this shows is that producing them per call costs more than the rate buys.
+
+## Final state, and why ~1000 tok/s is out of reach on this engine and card
+
+Verified on the banked configuration (`scripts/qwen4-sm61/run.sh`), same batch:
+
+```
+prefill  942.02 / 939.75 tok/s      (~94 % of 1000)
+decode    65.28 / 65.24 tok/s       (target 50)
+ids      653 357 22 22 15 16401     identical at every arm
+```
+
+The remaining blocks, each measured against what it could reach:
+
+| block | ms | what is left in it |
+|---|---|---|
+| experts gate/up + down | 493 + 239 | IQ1_S decode+dot at full fill is 3.42 TMAC/s vs MMQ's fill-adjusted 4.94 - a hand-written kernel is slower |
+| gdn / qsa proj / gdn out | 307 + 125 + 107 | MMQ 5.58 vs a pre-decoded int8 ceiling of 6.83, but producing the codes per call measured 875.26 tok/s (-67) and wrong ids |
+| qsa attn | 183 | a flash-style query tiling is the only idea left; ~40-50 ms |
+| dequant + wait copy | 130 + 49 | PCIe latency, invariant to batch, ring depth and reserve |
+| hc write / quantiser | 94 / ~48 | ~13 ms (warp-per-row, changes the reduction order) and ~24 ms |
+| shared expert, router, gdn rec | 81 / 19 / 95 | narrow shapes at 3.4-3.6 TMAC/s |
+
+Adding every remaining item optimistically - attention tiling 50, quantiser 24, hc write 13 - gives ~87 ms off a 2440 ms
+timeline: **~977 tok/s**. The target needs 140 ms. So the honest answer is that 942 is ~96 % of what this engine will do
+on a GTX 1080 for this model, and reaching ~1000 needs either a card where the sm_80+ fused expert kernels exist, or a
+kernel project that fixes what this session measured as the real constraint: llama.cpp's MMQ Q4_K rate (5.58 against a
+6.83 pre-decoded ceiling) and the IQ1_S decode (which no hand-written version beat).
