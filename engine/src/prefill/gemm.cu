@@ -1198,9 +1198,14 @@ constexpr int HI_BM = 128, HI_BN = 128, HI_BK = 32, HI_NT = 256;
 
 // The probe's tiling: W packed as k-groups in shared memory (so a warp's 16 threads read 16 consecutive words instead
 // of one bank), strided columns, register double buffer, and both scales folded per 32-value block.
+// `Wmn` and `Wsum` (nullable) carry a K-quant's min term: a Q4_K value is d*sc*q - dmin*m, so the block's product is
+// d*sc*sum(q*a) - dmin*m*sum(a) and the second term needs the column's min scale and the row's activation sum. With both
+// null this is the Q8_0-style path exactly as before.
+template <bool WithMin>
 __global__ void __launch_bounds__(HI_NT) hc_i8_gemm_kernel(const int8_t* __restrict__ A, const float* __restrict__ Sa,
                                                            const int8_t* __restrict__ W, const float* __restrict__ Sw,
-                                                           float* __restrict__ Y, int T, int N, int K, int ldy) {
+                                                           float* __restrict__ Y, int T, int N, int K, int ldy,
+                                                           const float* __restrict__ Wmn, const float* __restrict__ Wsum) {
     __shared__ __align__(16) int8_t As[2][HI_BM][HI_BK];
     __shared__ int32_t Ws4[2][HI_BK / 4][HI_BN];
     __shared__ float Sas[2][HI_BM], Sws[2][HI_BN];
@@ -1255,10 +1260,22 @@ __global__ void __launch_bounds__(HI_NT) hc_i8_gemm_kernel(const int8_t* __restr
         for (int i = 0; i < 8; ++i) sr[i] = Sas[buf][ty * 8 + i];
 #pragma unroll
         for (int j = 0; j < 8; ++j) sc[j] = Sws[buf][tx + j * 16];
+        if constexpr (WithMin) {   // a K-quant's min term: -dmin*m*sum(a), both read from global (L1-resident)
+            float mn[8], su[8];
 #pragma unroll
-        for (int i = 0; i < 8; ++i)
+            for (int j = 0; j < 8; ++j) mn[j] = Wmn[(size_t) (col0 + tx + j * 16) * nb + blk];
 #pragma unroll
-            for (int j = 0; j < 8; ++j) acc[i][j] += (float) part[i][j] * (sr[i] * sc[j]);
+            for (int i = 0; i < 8; ++i) su[i] = Wsum[(size_t) (row0 + ty * 8 + i) * nb + blk];
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+#pragma unroll
+                for (int j = 0; j < 8; ++j) acc[i][j] += (float) part[i][j] * (sr[i] * sc[j]) - mn[j] * su[i];
+        } else {
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+#pragma unroll
+                for (int j = 0; j < 8; ++j) acc[i][j] += (float) part[i][j] * (sr[i] * sc[j]);
+        }
         if (!more) break;
         __syncthreads();
         buf ^= 1;
@@ -1281,7 +1298,7 @@ __global__ void __launch_bounds__(HI_NT) hc_i8_gemm_kernel(const int8_t* __restr
 }
 
 bool Gemm::hc_i8(const uint16_t* X, const uint16_t* X_lo, int64_t ldx, const void* W, const float* S, float* Y,
-                 int64_t T, int64_t N, int64_t K, int64_t ldy) {
+                 int64_t T, int64_t N, int64_t K, int64_t ldy, const float* Wmn, const float* Wsum) {
     if (T <= 0 || N <= 0 || K <= 0 || X == nullptr || W == nullptr || S == nullptr || Y == nullptr) return false;
     if (K % 32 != 0) return false;
     if (ldy <= 0) ldy = N;
@@ -1307,8 +1324,12 @@ bool Gemm::hc_i8(const uint16_t* X, const uint16_t* X_lo, int64_t ldx, const voi
     hc_i8_quant_kernel<<<qgrid, 256, 0, (cudaStream_t) stream_>>>(X, X_lo, ldx > 0 ? ldx : K, xq, xs, T, K);
     if (cudaGetLastError() != cudaSuccess) { (void) cudaGetLastError(); return false; }
     const dim3 grid((unsigned) ((N + HI_BN - 1) / HI_BN), (unsigned) ((T + HI_BM - 1) / HI_BM));
-    hc_i8_gemm_kernel<<<grid, HI_NT, 0, (cudaStream_t) stream_>>>(xq, xs, (const int8_t*) W, S, Y, (int) T, (int) N,
-                                                                 (int) K, (int) ldy);
+    if (Wmn != nullptr)
+        hc_i8_gemm_kernel<true><<<grid, HI_NT, 0, (cudaStream_t) stream_>>>(xq, xs, (const int8_t*) W, S, Y, (int) T,
+                                                                           (int) N, (int) K, (int) ldy, Wmn, Wsum);
+    else
+        hc_i8_gemm_kernel<false><<<grid, HI_NT, 0, (cudaStream_t) stream_>>>(xq, xs, (const int8_t*) W, S, Y, (int) T,
+                                                                            (int) N, (int) K, (int) ldy, nullptr, nullptr);
     if (cudaGetLastError() != cudaSuccess) { (void) cudaGetLastError(); return false; }
     return true;
 }
