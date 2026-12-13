@@ -1550,7 +1550,18 @@ void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_
 bool Gemm::native_mmq(const uint16_t* X, int type, const void* W, float* Y, int64_t T, int64_t N, int64_t K,
                       int64_t ldy) {
     namespace mmq = strata::prefill::mmq;
-    constexpr int64_t kRows = 1024, kMaxK = 8192;
+    // kRows is the rows per MMQ chunk: 1024 splits a 2300-token prompt into 1024 + 1024 + 252, re-quantizing X for
+    // each chunk (and again for attn_gate) and leaving a quarter-full tile on the tail. STRATA_MMQ_ROWS raises it so a
+    // prompt of this size is one chunk; the identity table and the q8_1 staging grow with it (2560 costs ~21 MB).
+    // The default covers a 2304-token prompt in ONE chunk (measured: gdn 313 -> 310, qsa proj 129 -> 127, gdn out
+    // 110 -> 107, prefill 874.53/874.50 -> 880.67/878.73, ids identical). It costs ~19 MB of q8_1 staging instead of 8;
+    // a smaller card can put it back with STRATA_MMQ_ROWS=1024.
+    static const int64_t kRows = [] {
+        const char* v = std::getenv("STRATA_MMQ_ROWS");
+        const long long n = v != nullptr ? std::atoll(v) : 2304;
+        return n >= 256 ? (int64_t) n : (int64_t) 1024;
+    }();
+    constexpr int64_t kMaxK = 8192;
     static const bool enabled = [] {
         const char* e = std::getenv("STRATA_DENSE_MMQ");
         return e && e[0] == '1';
