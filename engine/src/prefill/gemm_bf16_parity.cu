@@ -62,6 +62,9 @@ int main(int argc, char** argv) {
     cublasSetStream(h, st);
 
     const Shape shapes[] = {
+        {2300, 256, 2048, 0, "router 2300 x 2048 -> 256"},
+        {2300, 8192, 2048, 0, "gdn qkv dense 2300 x 2048 -> 8192"},
+        {2300, 256, 8192, 0, "hc down 2300 x 8192 -> 256"},
         {4096, 320, 10240, 0, "hc down (activations sliced)"},
         {4096, 10240, 320, 0, "hc up"},
         {777, 2560, 2560, 0, "PLE value"},
@@ -105,7 +108,9 @@ int main(int argc, char** argv) {
                                 (int) s.K, X, CUDA_R_16BF, (int) s.K, &beta, dr, CUDA_R_32F, (int) ldy,
                                 CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
         };
-        if (ref(dx, zero) != CUBLAS_STATUS_SUCCESS || ref(dxlo, one) != CUBLAS_STATUS_SUCCESS) {
+        // Pascal has no BF16 cuBLAS GEMM (the reason Gemm::bf16 runs through FP32 there): --bench still measures it.
+        const bool ref_ok = ref(dx, zero) == CUBLAS_STATUS_SUCCESS && ref(dxlo, one) == CUBLAS_STATUS_SUCCESS;
+        if (!ref_ok && !bench) {
             std::printf("FAIL: reference cublasGemmEx\n");
             return 1;
         }
@@ -126,7 +131,7 @@ int main(int argc, char** argv) {
         for (int64_t t = 0; t < s.T && ldy > s.N; ++t)
             for (int64_t c = s.N; c < ldy; ++c)
                 if (y[(size_t) (t * ldy + c)] != 0.0f) ++bad;
-        const bool pass = bad == 0 && worst <= 1e-4 * mag;
+        const bool pass = ref_ok && bad == 0 && worst <= 1e-4 * mag;
         if (!pass) ++failures;
         std::printf("  %-32s T %5lld N %5lld K %5lld ldy %5lld: worst |diff| %.3e of max |ref| %.3e (rel %.2e) %s\n",
                     s.what, (long long) s.T, (long long) s.N, (long long) s.K, (long long) ldy, worst, mag, worst / mag,
@@ -142,7 +147,7 @@ int main(int argc, char** argv) {
                 return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / 20;
             };
             const double us_gemm = time([&] { gemm.bf16(dx, dw, dy, s.T, s.N, s.K, ldy); });
-            const double us_ref = time([&] { ref(dx, zero); });
+            const double us_ref = ref_ok ? time([&] { ref(dx, zero); }) : 0.0;
             std::printf("      bench: Gemm::bf16 %9.1f us   cuBLAS BF16 %9.1f us   (%.2fx)\n", us_gemm, us_ref,
                         us_ref / us_gemm);
         }

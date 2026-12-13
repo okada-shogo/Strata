@@ -1338,14 +1338,40 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
         // no room even for a tile says so.  A single output row stays cuBLAS's GEMV for path 1 (faster than the
         // conversions).  Every tile is a disjoint block of Y, so each gets the caller's beta.
         const int mult = path == 2 ? 2 : 1;   // 2-byte elements per converted value
-        int64_t w_rows = N;
-        int64_t x_rows = std::max<int64_t>(1, std::min<int64_t>(T, kXSliceElems / K));
+        // The tile walk is silent unless it has to shrink: STRATA_BF16_FIT_INFO=1 says so once per (N, K), which is how
+        // "the conversion buffers do not fit" is told apart from "they fit and the product itself is the cost".
+        struct FitSeen { int64_t N, K, w_rows, x_rows; };
+        static FitSeen g_seen[8];
+        static int g_seen_next = 0;
+        static const bool fit_info = [] {
+            const char* v = std::getenv("STRATA_BF16_FIT_INFO");
+            return v != nullptr && v[0] == '1';
+        }();
+        const int64_t w_full = N, x_full = std::max<int64_t>(1, std::min<int64_t>(T, kXSliceElems / K));
+        int64_t w_rows = w_full;
+        int64_t x_rows = x_full;
         bool fit = false;
         for (;;) {
             if (grow(tc_w_, tc_w_elems_, mult * w_rows * K) && grow(tc_x_, tc_x_elems_, mult * x_rows * K)) { fit = true; break; }
             if (w_rows <= 64 && x_rows <= 64) break;
             w_rows = std::max<int64_t>(std::min<int64_t>(w_rows, 64), w_rows / 2);
             x_rows = std::max<int64_t>(std::min<int64_t>(x_rows, 64), x_rows / 2);
+        }
+        if (fit && fit_info) {
+            bool seen = false;
+            for (int i = 0; i < 8 && !seen; ++i) seen = g_seen[i].N == N && g_seen[i].K == K && g_seen[i].w_rows > 0;
+            if (!seen) {
+                FitSeen* const slot = &g_seen[g_seen_next];
+                g_seen_next = (g_seen_next + 1) % 8;
+                slot->N = N;
+                slot->K = K;
+                slot->w_rows = w_rows;
+                slot->x_rows = x_rows;
+                std::fprintf(stderr, "prefill gemm: bf16 %lld x %lld (T %lld) fits at w_rows %lld x_rows %lld of %lld x %lld%s\n",
+                             (long long) N, (long long) K, (long long) T, (long long) w_rows, (long long) x_rows,
+                             (long long) w_full, (long long) x_full,
+                             (w_rows < w_full || x_rows < x_full) ? "  (SHRUNK)" : "");
+            }
         }
         if (!fit && path == 2) {   // Pascal has no BF16 cuBLAS call to fall back to; Volta keeps its raw one below
             std::fprintf(stderr, "prefill gemm: no GPU memory left for the %s conversion buffers of a %lld x %lld BF16 weight "

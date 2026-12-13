@@ -6189,7 +6189,21 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                           *wsd = need(v, "ffn_down_shexp.weight", err);
                     if (!wr || !wgi || !wsg || !wsu || !wsd) return false;
                     pt.mark(kPfRouter, cs);
+                    static cudaEvent_t rge0 = nullptr, rge1 = nullptr;
+                    static const bool rprof = std::getenv("STRATA_ROUTER_HOST_MS") != nullptr;
+                    if (rprof && rge0 == nullptr) { (void) cudaEventCreate(&rge0); (void) cudaEventCreate(&rge1); }
+                    const auto router_h0 = std::chrono::steady_clock::now();
+                    if (rprof) (void) cudaEventRecord(rge0, (cudaStream_t) cs);
                     if (!bf16_proj(m.gemm, wr, m.mixed_bf, m.logits, T, v.name("ffn_gate_inp.weight"), err, 0, m.mixed_bf_lo)) return false;
+                    if (rprof) {   // the real call, timed on the device and drained
+                        static int rl_n = 0;
+                        const double hms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - router_h0).count();
+                        (void) cudaEventRecord(rge1, (cudaStream_t) cs);
+                        (void) cudaEventSynchronize(rge1);
+                        float f = 0.0f;
+                        (void) cudaEventElapsedTime(&f, rge0, rge1);
+                        std::fprintf(stderr, "strata router: layer %d host %.3f ms gpu %.3f ms\n", rl_n++, hms, f);
+                    }
                     if (std::getenv("STRATA_ROUTER_INFO") != nullptr) {   // once: what the router projection actually is
                         static bool said = false;
                         if (!said) {
@@ -6197,6 +6211,46 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             std::fprintf(stderr, "strata router: kind %d data %d ne0 %lld ne1 %lld q8 %d hc_q8 %d N %lld n_expert %lld\n",
                                          (int) wr->kind, wr->data != nullptr, (long long) wr->ne0, (long long) wr->ne1,
                                          wr->q8_scale != nullptr, wr->hc_q8 != nullptr, (long long) N, (long long) m.g->n_expert);
+                            // where the operands actually live: the isolated bench runs this same shape in 0.525 ms, the
+                            // engine in 2.625 ms, and the difference has to be in the memory, not the product
+                            const auto mem = [](const void* p, const char* what) {
+                                cudaPointerAttributes a{};
+                                if (p == nullptr) { std::fprintf(stderr, "strata router: %s null\n", what); return; }
+                                const cudaError_t e = cudaPointerGetAttributes(&a, p);
+                                if (e != cudaSuccess) {
+                                    std::fprintf(stderr, "strata router: %s not a device pointer (unregistered host)\n", what);
+                                    (void) cudaGetLastError();
+                                    return;
+                                }
+                                std::fprintf(stderr, "strata router: %s type %d (1 device, 2 host-mapped, 3 managed) device %d\n", what,
+                                             (int) a.type, a.devicePointer != nullptr ? 1 : 0);
+                            };
+                            mem((const void*) wr->data, "W");
+                            mem((const void*) m.mixed_bf, "X");
+                            mem((const void*) m.logits, "Y");
+                            // the same call again, three times back to back: the isolated bench runs this shape in 0.525 ms
+                            // on this card, the stage takes 2.625 ms a layer, and a repeat says which of the two is state
+                            {
+                                cudaEvent_t e0 = nullptr, e1 = nullptr;
+                                cudaEventCreate(&e0);
+                                cudaEventCreate(&e1);
+                                for (int rep = 0; rep < 3; ++rep) {
+                                    cudaEventRecord(e0, (cudaStream_t) cs);
+                                    if (!bf16_proj(m.gemm, wr, m.mixed_bf, m.logits, T, v.name("ffn_gate_inp.weight"), err, 0,
+                                                   m.mixed_bf_lo)) return false;
+                                    cudaEventRecord(e1, (cudaStream_t) cs);
+                                    cudaEventSynchronize(e1);
+                                    float ms = 0.0f;
+                                    cudaEventElapsedTime(&ms, e0, e1);
+                                    std::fprintf(stderr, "strata router: repeat %d %.3f ms (T %lld N %lld K %lld)\n", rep, ms,
+                                                 (long long) T, (long long) wr->ne1, (long long) wr->ne0);
+                                }
+                                cudaEventDestroy(e0);
+                                cudaEventDestroy(e1);
+                                // the repeats are the same deterministic product: put the real one back so the run is unchanged
+                                if (!bf16_proj(m.gemm, wr, m.mixed_bf, m.logits, T, v.name("ffn_gate_inp.weight"), err, 0,
+                                               m.mixed_bf_lo)) return false;
+                            }
                         }
                     }
 #ifdef STRATA_WITH_LOOP

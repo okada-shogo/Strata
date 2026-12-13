@@ -343,3 +343,33 @@ closed**, and their sum (234 ms) was already below the 310 ms the 1000 tok/s tar
 Conclusion for this card, measured rather than argued: the engine reaches 875-880 tok/s on Qwen4-35B-A3B UD-IQ1_S
 (~88 % of 1000). The residual is the expert GEMMs (732 ms at llama.cpp MMQ's own limit) plus PCIe latency for the
 streamed experts (129 ms); neither has a lever left that was not measured and rejected.
+
+## CORRECTION: the router's 105 ms is not the GEMM - it is the CPU share stalling the stream
+
+Two sections above say "the router's 106 ms IS the GEMM". Measured on 2026-12-14, that is wrong.
+
+An event pair around each of the 40 router calls, drained and timed on the device, reads **0.465-0.510 ms a layer**
+(p50 0.476, 19 ms for the prompt). `gemm_bf16_parity --bench` on the same shape (`T 2300, N 256, K 2048`, model not
+loaded) reads 525 us. So the product is fine and the mark's remaining **86 ms is stream idle charged to that phase**.
+
+The phase-by-phase difference with the CPU share off names the cause:
+
+| phase | share on | share off | delta |
+|---|---|---|---|
+| gemm gate/up | 490 | 542 | -52 |
+| gemm down | 239 | 266 | -27 |
+| dequant | 130 | 143 | -13 |
+| **router gemm** | **105** | **19** | **+86** |
+| **wait copy** | **55** | **7** | **+48** |
+| **shared expert** | **0** | **85** | **-85** |
+| gdn | 313 | 335 | -22 |
+| total | 2491 | 2563 | -72 |
+
+`cpu_fut.get()` (prefill.cpp:8583) blocks the prefill thread until the CPU experts of that layer are done; the stream
+drains while it waits, and the idle is charged to the next phases that get marked. The share is still a net win
+(+38 tok/s), because it removes 92 ms of expert work and hides the shared expert entirely, but it pays 134 ms of stall
+to do it. Removing the stall without losing the overlap would put the prompt at ~2357 ms (**~976 tok/s**).
+
+Two hypotheses were killed by measurement on the way, both worth not repeating: the `grow()` tile walk does **not**
+shrink at this VRAM headroom (`STRATA_BF16_FIT_INFO` prints `fits at w_rows 256 x_rows 2300 of 256 x 2300`), and the
+operands are device memory (`cudaPointerGetAttributes`: type 2), not the mapped host.
