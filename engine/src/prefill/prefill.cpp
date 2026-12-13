@@ -5593,6 +5593,18 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         wi->kind != core::WeightKind::Bf16InF32 || !wi->data || wi->ne0 != D || wi->ne1 != HC ||
                         !strata_pf_hcdown_bf16(m.xn16, ldx, (const uint16_t*) wd->data, (const uint16_t*) wi->data, LR,
                                                HC, m.lo, inj_cur, T, D, m.cs)) {
+                        static bool said = false;   // once: which condition the fused HC path fails on this pack
+                        if (!said) {
+                            said = true;
+                            std::fprintf(stderr,
+                                         "prefill: STRATA_PF_HCDOWN guard: D %lld LR %lld HC %lld ldx %lld T %lld | "
+                                         "down kind %d data %d ne0 %lld ne1 %lld | inject kind %d data %d ne0 %lld ne1 %lld | "
+                                         "q8 %d/%d\n",
+                                         (long long) D, (long long) LR, (long long) HC, (long long) ldx, (long long) T,
+                                         (int) wd->kind, wd->data != nullptr, (long long) wd->ne0, (long long) wd->ne1,
+                                         (int) wi->kind, wi->data != nullptr, (long long) wi->ne0, (long long) wi->ne1,
+                                         wd->q8_scale != nullptr, wi->q8_scale != nullptr);
+                        }
                         err = "prefill: STRATA_PF_HCDOWN could not run the hyper-connection projections";
                         return false;
                     }
