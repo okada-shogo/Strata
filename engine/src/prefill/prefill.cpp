@@ -5613,8 +5613,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 {
                     static const bool hd_k = [] { const char* v = std::getenv("STRATA_HC_DOWN_KERNEL"); return v != nullptr && v[0] == '1'; }();
                     const bool done = !hcd && !hdown && hd_k && wd->kind == core::WeightKind::Bf16InF32 && wd->data &&
-                                      wd->ne0 == D && wd->ne1 == LR && wd->q8_scale == nullptr && m.xn16_lo == nullptr &&
-                                      m.gemm.hc_down(m.xn16, ldx, (const uint16_t*) wd->data, m.lo, T, LR, D, 0);
+                                      wd->ne0 == D && wd->ne1 == LR && wd->q8_scale == nullptr &&
+                                      m.gemm.hc_down(m.xn16, m.xn16_lo, ldx, (const uint16_t*) wd->data, m.lo, T, LR, D, 0);
                     if (!done && !hcd && !hdown && !bf16_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err, 0, m.xn16_lo, ldx != D ? ldx : 0, m.cs, xf16)) return false;
                 }
                 gr_silu(m.lo, m.lo16, T, m.cs, m.lo16_lo);

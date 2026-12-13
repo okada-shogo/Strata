@@ -113,8 +113,8 @@ public:
 
     /// The hyper-connection down projection (Y[T x N] = X[T x K] . W[N x K]^T, both BF16, fp32 out) as a tiled NT
     /// GEMM: false when the shape is not one it takes (the caller keeps its GEMM).
-    bool hc_down(const uint16_t* X, int64_t ldx, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K,
-                 int64_t ldy = 0);
+    bool hc_down(const uint16_t* X, const uint16_t* X_lo, int64_t ldx, const uint16_t* W, float* Y, int64_t T,
+                 int64_t N, int64_t K, int64_t ldy = 0);
 
     /// The hyper-connection inject (out[T x HC] = x[T x K] bf16 . w[HC x K] bf16) as a purpose-built GEMV: false when
     /// the shape is not this one (the caller keeps its GEMM).
