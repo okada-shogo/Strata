@@ -244,3 +244,20 @@ before closing this route either way** - the engine prints the routed expert cou
 
 Do not touch: `hc write`/`hc mix` (already ~220 GB/s of a ~300 GB/s card), the expert tiles (widest J everywhere), or
 `STRATA_MMQ_DIRECT` (measured slower).
+
+## A larger quant measured: faster expert GEMMs, slower prompt (streaming is the binding cost)
+
+GSQ-RCO-IQ2_S was downloaded, split and packed (`qwen4_split_gguf.py` -> `iq_pack.py --compat-bf16`, trunk 13 GB, pack
+1.8 GB) and measured against IQ1_S with the full current configuration. Note: that repo publishes only the first shard, so
+the PLE table came from the UD-IQ1_S shard 2 (`per_layer_token_embd.weight`, IQ4_NL) - the same tensor, and the run is
+therefore not a pure quant comparison, but the expert-path numbers are like for like.
+
+| quant | prefill | gemm gate/up | gemm down | gather | experts streamed |
+|---|---|---|---|---|---|
+| UD-IQ1_S | **860.35 tok/s** | 491 ms | 237 ms | 128 ms | 3353 |
+| GSQ-RCO-IQ2_S | 846.26 tok/s | **425 ms** | 231 ms | **108 ms** | **4547** |
+
+The larger quant does what was hoped on the arithmetic - gate/up 66 ms faster, gather 20 ms faster - but it streams 1,194
+more experts, and that costs more than the GEMM saved. **The binding constraint at this point is expert streaming, not the
+expert GEMM.** Any further work should attack the staging path (async routing readback with a ring so a layer's grouping
+overlaps its gate/up, and residency), not the product.
