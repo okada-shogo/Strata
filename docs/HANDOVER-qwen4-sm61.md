@@ -536,3 +536,24 @@ timeline: **~977 tok/s**. The target needs 140 ms. So the honest answer is that 
 on a GTX 1080 for this model, and reaching ~1000 needs either a card where the sm_80+ fused expert kernels exist, or a
 kernel project that fixes what this session measured as the real constraint: llama.cpp's MMQ Q4_K rate (5.58 against a
 6.83 pre-decoded ceiling) and the IQ1_S decode (which no hand-written version beat).
+
+### Which kernel owns "qsa attn" 183 ms: narrowed to the decode-loop branch, not proven
+
+The dispatch is visible with `STRATA_PATTN_F16_TRACE=1` on an idle card:
+
+```
+strata prefill: QSA layers: norm + rope in one pass on, attention gate in the attention epilogue off
+(no "pattn f16: n_q ..." line)
+```
+
+so `gated == false` and the f16 kernel (`qsa_pattn_f16.cu`, `qsa_pattn_batch`) did **not** do the work - which is also
+why changing its `CHUNK` from 64 to 32 moved nothing (182-183 ms either way) and was reverted.
+
+`qsa_prompt_attn_batch` cannot be it either: `qsa_prompt_attn.cu:3746` returns false for `cc < 75`, and this card is
+sm_61 - the function exits before launching anything.
+
+That leaves the branch after it, the `qsa_decode_attn_batch` loop (prefill.cpp ~6172), as the likely implementation of the
+183 ms. **Not proven**: it needs a trace line inside that loop on an idle GPU, and two earlier attributions of this block
+were wrong (first the CHUNK experiment, then a conclusion drawn from a run that had died at load with
+`STRATA_HC_REQ8: cudaMalloc failed`). The rule that would have caught the second: check the log contains a prefill line
+before concluding anything from a missing trace line.
