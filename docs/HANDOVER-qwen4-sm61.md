@@ -78,6 +78,12 @@ Build: `cmake -S engine -B build-mmq -DSTRATA_ENABLE_CUDA=ON -DSTRATA_NATIVE_EXP
 The gap is ~365 ms (2300 ms wall for 1000 tok/s vs 2665 ms now). The only measured path to it is the IQ1_S group GEMM;
 everything else on the board is within ~20 % of its hardware limit.
 
+**The expert GEMMs are compute-bound, so that project is justified by measurement.** Doubling the prompt (2300 -> 4600
+tokens) takes gemm gate/up 490 -> 867 ms (1.77x) and gemm down 237 -> 446 ms (1.88x) while the gather only goes
+129 -> 163 ms (1.26x): the products scale with the work, the grouping overhead does not. The bar a replacement must beat
+at 2300 tokens is gate/up 490 ms and down 237 ms. (A longer prompt already measures 872.3 tok/s, 11 more than at 2300,
+because the gather amortises.)
+
 ## Reproduction
 
 ```sh

@@ -435,3 +435,22 @@ group's rows contiguous in the layer's row space. Measured at 2300 tokens, two i
 | **TIER_SORT=1** | **489 / 491 ms** | **237 / 239 ms** | **863.1 / 858.0** |
 
 That is -42 ms and -23 ms in the two expert products, ~+9 tok/s on the prompt. It is set in `run.sh`.
+
+## Is a new expert GEMM worth writing? Yes - it is compute-bound (measured)
+
+The expert products are llama.cpp's IQ1_S/IQ2_XXS dp4a MMQ. Before committing to writing a replacement, the scaling
+with prompt length says whether a faster kernel can help at all:
+
+| prompt | gemm gate/up | gemm down | expert gather | prefill |
+|---|---|---|---|---|
+| 2300 tokens | 490 ms | 237 ms | 129 ms | 860.9 tok/s |
+| 4600 tokens | 867 ms (1.77x) | 446 ms (1.88x) | 163 ms (1.26x) | 872.3 tok/s |
+
+Both products scale ~linearly with the token count, so they are **compute-bound**: a kernel that does more per cycle
+would show up directly. The gather does not (1.26x) - it is the price of 16-expert grouping and amortises, which is
+also why the longer prompt is 11 tok/s faster overall.
+
+So the IQ1_S group GEMM is the right next project, and it has a clear bar to beat: gate/up 490 ms and down 237 ms at
+2300 tokens. The levers that worked for `Gemm::hc_down` apply (16-byte staging, one FMA per element after folding, 8x4
+a thread); the new work is the IQ1_S block decode (grid tables + high bits + sign, 256 values a block), the q8_1
+activation quantisation and the per-expert bounds of the gather layout.
