@@ -45,27 +45,34 @@ __global__ void __launch_bounds__(256) peak_kernel(int iters, int* __restrict__ 
     out[threadIdx.x] = c0 + c1 + c2 + c3 + c4 + c5 + c6 + c7;
 }
 
-// Tiled int8 GEMM, 128x128 tile, 256 threads, 8x8 a thread, double buffered through registers: the next k-step's
-// global loads are issued before the current one is computed, so the latency is covered by arithmetic.
+// Tiled int8 GEMM, 128x128 tile, 256 threads, 8x8 a thread, double buffered through registers.
+//
+// Bank conflicts were the first cut's problem and they are structural, not accidental: with W stored as [row][k] and a
+// thread owning 8 CONSECUTIVE columns, every thread of a warp reads the same bank - (row*BK + k)/4 mod 32 depends on the
+// row group alone - so all 16 were served one at a time (16-way). Two changes remove it:
+//   * W is transposed into k-groups in shared memory: Ws4[k4][n] holds the 4 int8 of group k4 for column n, so the word
+//     a thread wants is indexed by its column.
+//   * each thread's 8 columns are STRIDED (tx + j*16, j = 0..7) instead of consecutive, so the 16 threads of a warp
+//     read 16 consecutive words - one bank each.
 constexpr int BM = 128, BN = 128, BK = 32, NT = 256;
 __global__ void __launch_bounds__(NT) gemm_kernel(const int8_t* __restrict__ A, const int8_t* __restrict__ W,
                                                  int32_t* __restrict__ C, int M, int N, int K) {
     __shared__ __align__(16) int8_t As[2][BM][BK];
-    __shared__ __align__(16) int8_t Ws[2][BN][BK];
+    __shared__ int32_t Ws4[2][BK / 4][BN];
     const int tx = threadIdx.x % 16, ty = threadIdx.x / 16;   // 16 x 16 threads, 8 x 8 outputs each
     const int row0 = blockIdx.y * BM, col0 = blockIdx.x * BN;
 
-    // one 16-byte chunk a thread: A is 128 rows x 32 B = 256 chunks, W the same
-    const int ar = threadIdx.x / 2, ak = (threadIdx.x % 2) * 16;
+    const int ar = threadIdx.x / 2, ak = (threadIdx.x % 2) * 16;   // A: 128 rows x 32 B = 256 chunks of 16 B
     const int gr = row0 + ar, gc = col0 + ar;
 
     int4 pa, pw;
-    if (gr < M) pa = *reinterpret_cast<const int4*>(&A[(size_t) gr * K + ak]);
-    else pa = make_int4(0, 0, 0, 0);
-    if (gc < N) pw = *reinterpret_cast<const int4*>(&W[(size_t) gc * K + ak]);
-    else pw = make_int4(0, 0, 0, 0);
+    pa = gr < M ? *reinterpret_cast<const int4*>(&A[(size_t) gr * K + ak]) : make_int4(0, 0, 0, 0);
+    pw = gc < N ? *reinterpret_cast<const int4*>(&W[(size_t) gc * K + ak]) : make_int4(0, 0, 0, 0);
     *reinterpret_cast<int4*>(&As[0][ar][ak]) = pa;
-    *reinterpret_cast<int4*>(&Ws[0][ar][ak]) = pw;
+    {
+        const int* const v = reinterpret_cast<const int*>(&pw);
+        for (int g = 0; g < 4; ++g) Ws4[0][ak / 4 + g][ar] = v[g];
+    }
 
     int32_t acc[8][8];
 #pragma unroll
@@ -75,21 +82,19 @@ __global__ void __launch_bounds__(NT) gemm_kernel(const int8_t* __restrict__ A, 
     __syncthreads();
 
     int buf = 0;
-    for (int k0 = 0; k0 + BK < K + BK; k0 += BK) {
+    for (int k0 = 0;; k0 += BK) {
         const bool more = k0 + BK < K;
-        if (more) {   // issue the next tile's loads; they land while this step computes
-            const size_t off = (size_t) gr * K + k0 + BK + ak;
-            pa = gr < M ? *reinterpret_cast<const int4*>(&A[off]) : make_int4(0, 0, 0, 0);
-            const size_t woff = (size_t) gc * K + k0 + BK + ak;
-            pw = gc < N ? *reinterpret_cast<const int4*>(&W[woff]) : make_int4(0, 0, 0, 0);
+        if (more) {   // the next tile's loads, issued before this step computes
+            pa = gr < M ? *reinterpret_cast<const int4*>(&A[(size_t) gr * K + k0 + BK + ak]) : make_int4(0, 0, 0, 0);
+            pw = gc < N ? *reinterpret_cast<const int4*>(&W[(size_t) gc * K + k0 + BK + ak]) : make_int4(0, 0, 0, 0);
         }
 #pragma unroll
-        for (int kb = 0; kb < BK; kb += 4) {
+        for (int k4 = 0; k4 < BK / 4; ++k4) {
             int a[8], w[8];
 #pragma unroll
-            for (int i = 0; i < 8; ++i) a[i] = *reinterpret_cast<const int*>(&As[buf][ty * 8 + i][kb]);
+            for (int i = 0; i < 8; ++i) a[i] = *reinterpret_cast<const int*>(&As[buf][ty * 8 + i][k4 * 4]);
 #pragma unroll
-            for (int j = 0; j < 8; ++j) w[j] = *reinterpret_cast<const int*>(&Ws[buf][tx * 8 + j][kb]);
+            for (int j = 0; j < 8; ++j) w[j] = Ws4[buf][k4][tx + j * 16];
 #pragma unroll
             for (int i = 0; i < 8; ++i)
 #pragma unroll
@@ -99,7 +104,10 @@ __global__ void __launch_bounds__(NT) gemm_kernel(const int8_t* __restrict__ A, 
         __syncthreads();
         buf ^= 1;
         *reinterpret_cast<int4*>(&As[buf][ar][ak]) = pa;
-        *reinterpret_cast<int4*>(&Ws[buf][ar][ak]) = pw;
+        {
+            const int* const v = reinterpret_cast<const int*>(&pw);
+            for (int g = 0; g < 4; ++g) Ws4[buf][ak / 4 + g][ar] = v[g];
+        }
         __syncthreads();
     }
 #pragma unroll
@@ -108,7 +116,7 @@ __global__ void __launch_bounds__(NT) gemm_kernel(const int8_t* __restrict__ A, 
         if (r >= M) continue;
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
-            const int c = col0 + tx * 8 + j;
+            const int c = col0 + tx + j * 16;
             if (c < N) C[(size_t) r * N + c] = acc[i][j];
         }
     }

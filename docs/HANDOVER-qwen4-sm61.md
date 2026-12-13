@@ -398,3 +398,30 @@ ways on the banks for any row stride that stays 16-byte aligned), higher occupan
 unpack that costs less than the fp32 widening it replaces. That is a real kernel project with a measured ceiling of
 5.58 -> ~10 TMAC/s (dense 544 ms -> ~300, experts 729 -> ~410, i.e. below 2300 ms and over 1000 tok/s), and the two
 attempts here are evidence about the difficulty, not about the ceiling.
+
+### The probe beats the engine's kernel: 9.0-10.6 TMAC/s against MMQ's 5.58
+
+The first tiled kernel ran at 1.68 TMAC/s and the second (8x8 a thread, 128x128 tile, register double buffer) at
+3.57 - both below the MMQ they were meant to replace. The third change was the one that mattered, and it was structural
+rather than arithmetic:
+
+* W was stored as `[row][k]` and each thread owned 8 CONSECUTIVE columns, so `(row*BK + k)/4 mod 32` depended on the
+  row group alone and **all 16 threads of a warp read the same bank** - a 16-way conflict on every W load;
+* packing W into k-groups in shared memory (`Ws4[k4][n]`, the 4 bytes of group k4 for column n, so the word is indexed
+  by the thread's column) and giving each thread STRIDED columns (`tx + j*16`) makes the 16 threads of a warp read 16
+  consecutive words - one bank each.
+
+Result, exact against a host reference at every shape:
+
+| shape | ms | TMAC/s | % of the card |
+|---|---|---|---|
+| 2300 x 8192 x 2048 | 4.26 | **9.05** | 51 |
+| 2300 x 4096 x 2048 | 1.88 | **10.28** | 58 |
+| 2300 x 2048 x 4096 | 1.82 | **10.60** | 60 |
+| 2300 x 256 x 2048 (router) | 0.13 | **9.58** | 54 |
+| 4600 x 8192 x 2048 | 8.33 | **9.26** | 52 |
+
+So the engine's dense path (5.58 TMAC/s on Q4_K) is not at the card's limit and not at a well-written int8 kernel's limit
+either. What has NOT been shown: that a Q4_K version of this kernel keeps the rate - K-quants carry a per-32 min term
+(`w = d*q - dmin*m`) that plain int8 does not, and llama.cpp's MMQ pays for the second accumulator. The measured headroom
+is real; carrying it into the engine is the open work.
