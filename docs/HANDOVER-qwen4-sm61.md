@@ -615,3 +615,13 @@ int8 K/V)") was accurate; it describes `qsa_pattn.cu`.
 So the attention block is closed as measured: **181-183 ms is the sm_6x int8 prompt kernel's own cost** at these
 dimensions on this card, with no refused alternative waiting behind a guard. The rule that would have saved three
 sweeps: resolve the SYMBOL to its defining file before editing an implementation.
+
+### The hc quantiser is memory-bound (the divides were not the cost)
+
+`hc_i8_quant_kernel` did eight fp32 divides a thread (one per value) on a pass worth ~48 ms of the down stage's 100 ms,
+so hoisting a reciprocal looked like an easy win. Measured: `hc read: down+silu` 101 / 100 ms against the 100 ms base,
+prefill 940.36 / 939.02 - nothing. Reverted, because `v * (1/s)` and `v / s` can round the last ulp differently and an
+int8 code can flip: no gain is worth a numerics change on a path whose ids are the quality gate.
+
+The ~48 ms is the memory: two bf16 reads (hi and lo) plus an int8 write and a scale a block, 80 calls a prompt, against
+a ~25 ms traffic floor at 300 GB/s. Near the bound; no further tiling proposed.
