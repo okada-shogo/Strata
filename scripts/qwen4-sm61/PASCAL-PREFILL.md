@@ -366,3 +366,25 @@ values" must be checked by printing samples beside the reduction, never by the r
 
 The int8 form of the same kernels is bit-exact and measures 181 ms, but needs `--kv int8`, which changes what is
 cached.
+
+## Hyper-connection inject: a purpose-built bf16 GEMV (90 -> 44 ms)
+
+The inject (`inj = xn16 · wi`, `[T x 8192] x [8192 x 4]`) is the worst-efficiency block on the card: 6 GFLOP in 89 ms,
+re-reading the same 38 MB a layer that the down projection just read, because cuBLAS's N = 4 GEMM gives it almost no
+parallelism (17 GB/s of a ~300 GB/s card).
+
+`Gemm::hc_inject` takes it directly: one block a token row, 128 threads striding K in bf16 halves, four fp32
+accumulators a thread, a shared-memory tree reduce. Measured at 2300 tokens:
+
+| | inject | prefill |
+|---|---|---|
+| cuBLAS N=4 | 90 ms | 837.7 tok/s |
+| **hc_inject** | **44 ms** | **846.6 tok/s** |
+
+Same output ids (`653 357 22 22 15 16401 ...`). The kernel is bandwidth-bound as written (~170 GB/s counting the
+weight rows each block re-reads from L2); taking several token rows a block would cut that traffic about 4x and is the
+next step on it.
+
+Two attempts before this one, both measured and both rejected: folding the inject rows onto the down projection's N
+(one 8192x260 GEMM) removed the inject entirely but pushed the down stage 184 -> 261 ms at N=260 and 270 ms at N=288,
+because cuBLAS's SGEMM loses its fast tile at those widths - a net 10 ms loss, reverted with the numbers recorded.

@@ -1022,6 +1022,42 @@ void gemm_set_dense_f32(int mode) { g_dense_f32 = mode; }
 #else
 void gemm_set_dense_f32(int) {}
 #endif
+// The hyper-connection inject: out[T x HC] = x[T x K] (bf16) . w[HC x K] (bf16). cuBLAS runs this as an N = 4 GEMM at
+// 17 GB/s (89 ms a prompt on the 1080) because four columns give it almost no parallelism. Here one block takes a token
+// row: 128 threads stride the K rows in halves, each keeps HC fp32 accumulators, a shared-memory tree reduces them.
+// w (HC x K = 64 KB) stays in L2 across blocks, so DRAM traffic is x's rows, which the down projection also reads.
+__global__ void hc_inject_kernel(const uint16_t* __restrict__ x, int64_t ldx, const uint16_t* __restrict__ w,
+                                 float* __restrict__ out, int64_t K, int HC) {
+    const int64_t t = blockIdx.x;
+    const int tid = threadIdx.x, nt = blockDim.x;
+    const uint16_t* __restrict__ row = x + t * ldx;
+    __shared__ float sm[4][128];
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int64_t k = tid; k < K; k += nt) {
+        const float xv = __uint_as_float((uint32_t) row[k] << 16);   // bf16 -> fp32 (exact)
+        for (int j = 0; j < HC; ++j) acc[j] = fmaf(__uint_as_float((uint32_t) w[(int64_t) j * K + k] << 16), xv, acc[j]);
+    }
+    for (int j = 0; j < HC; ++j) sm[j][tid] = acc[j];
+    __syncthreads();
+    for (int st = nt / 2; st > 0; st >>= 1) {
+        if (tid < st) {
+            for (int j = 0; j < HC; ++j) sm[j][tid] += sm[j][tid + st];
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        for (int j = 0; j < HC; ++j) out[t * HC + j] = sm[j][0];
+    }
+}
+
+bool Gemm::hc_inject(const uint16_t* X, int64_t ldx, const uint16_t* W, float* Y, int64_t T, int64_t HC, int64_t K) {
+    if (T <= 0 || K <= 0 || HC <= 0 || HC > 4 || X == nullptr || W == nullptr || Y == nullptr) return false;
+    if (ldx < K) ldx = K;
+    hc_inject_kernel<<<(unsigned) T, 128, 0, (cudaStream_t) stream_>>>(X, ldx, W, Y, K, (int) HC);
+    if (cudaGetLastError() != cudaSuccess) { (void) cudaGetLastError(); return false; }
+    return true;
+}
+
 bool Gemm::bf16_hcd_exact(const uint16_t* X, int64_t ldx, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K) {
 #if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
     static std::atomic<bool> told{false};

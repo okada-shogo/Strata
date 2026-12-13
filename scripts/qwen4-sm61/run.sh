@@ -19,6 +19,9 @@ export STRATA_DENSE_MMQ=1 STRATA_MMQ_KQ=1
 # The sm_6x prompt attention on an fp16 KV cache (qsa_pattn_f16.cu): bit-identical to the decode kernel
 # (host-check max |diff| 0), 314 -> 239 ms. Measured 836-841 tok/s at 2300 tokens.
 export STRATA_PATTN_SM60=1
+# The hyper-connection inject as a purpose-built bf16 GEMV (Gemm::hc_inject): cuBLAS runs that N=4 product at
+# 17 GB/s; the kernel does 90 -> 44 ms with the same output ids.
+export STRATA_HC_INJECT_KERNEL=1
 
 # A native (IQ) pack is refused unless --native, --spec >= 2, --expert-profile and --prefill are given.
 exec "$B" --pack "$PACK" \

@@ -5684,7 +5684,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     }
                 }
 #endif
-                if (!hcd && !inj_ready && !bf16_proj(m.gemm, wi, m.xn16, inj_cur, T, si, err, 0, m.xn16_lo, ldx != D ? ldx : 0, m.cs, xf16)) return false;
+                {
+                    static const bool inj_k = [] { const char* v = std::getenv("STRATA_HC_INJECT_KERNEL"); return v != nullptr && v[0] == '1'; }();
+                    const bool done = !hcd && !inj_ready && inj_k && wi->kind == core::WeightKind::Bf16InF32 && wi->data &&
+                                      wi->ne0 == D && wi->ne1 == HC && wi->q8_scale == nullptr && HC <= 4 &&
+                                      m.gemm.hc_inject(m.xn16, ldx, (const uint16_t*) wi->data, inj_cur, T, HC, D);
+                    if (!done && !hcd && !inj_ready && !bf16_proj(m.gemm, wi, m.xn16, inj_cur, T, si, err, 0, m.xn16_lo, ldx != D ? ldx : 0, m.cs, xf16)) return false;
+                }
                 inj_ready = false;
                 pt.mark(kPfHcMix, cs);
                 if (upmixed) {
