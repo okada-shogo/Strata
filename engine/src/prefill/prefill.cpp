@@ -4270,6 +4270,15 @@ bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, 
     if (w->kind != core::WeightKind::Bf16InF32 || !w->data) { err = "prefill: " + name + " is not a resident BF16 tensor"; return false; }
     const uint16_t* wb = (const uint16_t*) w->data;
     if (w->q8_scale != nullptr) {
+        // STRATA_HC_I8=1: dp4a on the codes as they are (int8 weights, int8 activations per 32 values) instead of
+        // expanding them to bf16 for an FP32 product. tools/dp4a_probe.cu measures 7.38 TMAC/s on the down shape and
+        // 6.19 on the up shape, against 2.5-3.3 for the FP32 path.
+        static const bool hc_i8_on = [] {
+            const char* v = std::getenv("STRATA_HC_I8");
+            return v != nullptr && v[0] == '1';
+        }();
+        if (hc_i8_on && gm.hc_i8(X, X_lo, ldx, w->data, w->q8_scale, Y, T, w->ne1 > 0 ? w->ne1 : 1, w->ne0, ldy))
+            return true;
         // STRATA_HC_REQ8: the GEMM takes bf16, so the int8 codes are expanded into one reused scratch on this stream
         static uint16_t* scratch = nullptr;
         static int64_t cap = 0;

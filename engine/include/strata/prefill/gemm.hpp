@@ -116,6 +116,12 @@ public:
     bool hc_down(const uint16_t* X, const uint16_t* X_lo, int64_t ldx, const uint16_t* W, float* Y, int64_t T,
                  int64_t N, int64_t K, int64_t ldy = 0);
 
+    /// The hyper-connection projections from their int8 codes [N][K] + one fp32 scale per 32 values ([N][K/32]),
+    /// with the activations quantized to int8 per 32 values: dp4a instead of expanding the codes to bf16 and running
+    /// FP32. False when the shape does not fit the tile (the caller keeps its GEMM).
+    bool hc_i8(const uint16_t* X, const uint16_t* X_lo, int64_t ldx, const void* W, const float* S, float* Y,
+               int64_t T, int64_t N, int64_t K, int64_t ldy = 0);
+
     /// The hyper-connection inject (out[T x HC] = x[T x K] bf16 . w[HC x K] bf16) as a purpose-built GEMV: false when
     /// the shape is not this one (the caller keeps its GEMM).
     bool hc_inject(const uint16_t* X, int64_t ldx, const uint16_t* W, float* Y, int64_t T, int64_t HC, int64_t K);

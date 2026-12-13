@@ -1142,6 +1142,156 @@ __global__ void __launch_bounds__(256) hc_down_kernel(const uint16_t* __restrict
     }
 }
 
+// ---- the hyper-connection projections straight from their int8 codes ---------------------------------------------
+// A hyper-connection weight arrives as int8 codes [N][K] with one fp32 scale per 32 contiguous values
+// (`WeightRef::q8_scale`, [N][K/32]), and until now every call expanded them to bf16 (hc_q8_to_bf16) and ran an FP32
+// GEMM - 2.5-3.3 TMAC/s of arithmetic on 8.9 TFLOP/s of fp32.  The codes are already the form dp4a wants: quantize the
+// activations to int8 per 32 values, dot, and apply both scales per block.  The probe in tools/dp4a_probe.cu measures
+// 7.38 TMAC/s on the down shape (256 x 8192) and 6.19 on the up shape (8192 x 256).
+__device__ __forceinline__ float hc_i8_bf16(const uint16_t h) { return __uint_as_float((uint32_t) h << 16); }
+
+__global__ void __launch_bounds__(256) hc_i8_quant_kernel(const uint16_t* __restrict__ X,
+                                                          const uint16_t* __restrict__ X_lo, int64_t ldx,
+                                                          int8_t* __restrict__ Xq, float* __restrict__ Sx,
+                                                          int64_t T, int64_t K) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int64_t blk = (int64_t) blockIdx.x * 8 + warp;   // one warp a 32-value block
+    if (blk >= K / 32) return;
+    const int64_t row = (int64_t) blockIdx.y;
+    const int64_t k0 = blk * 32;
+    // the BF16x2 split (hi + lo) is summed here: the low part is below an int8's resolution, so one quantised copy is
+    // the same answer the two FP32 products reach to well inside their own rounding
+    const float v = hc_i8_bf16(X[row * ldx + k0 + lane]) +
+                    (X_lo != nullptr ? hc_i8_bf16(X_lo[row * ldx + k0 + lane]) : 0.0f);
+    float m = fabsf(v);
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, off));
+    const float s = m > 0.0f ? m * (1.0f / 127.0f) : 0.0f;
+    int q = s > 0.0f ? (int) lrintf(v / s) : 0;
+    q = q < -127 ? -127 : (q > 127 ? 127 : q);
+    Xq[row * K + k0 + lane] = (int8_t) q;
+    if (lane == 0) Sx[row * (K / 32) + blk] = s;
+}
+
+constexpr int HI_BM = 128, HI_BN = 128, HI_BK = 32, HI_NT = 256;
+
+// The probe's tiling: W packed as k-groups in shared memory (so a warp's 16 threads read 16 consecutive words instead
+// of one bank), strided columns, register double buffer, and both scales folded per 32-value block.
+__global__ void __launch_bounds__(HI_NT) hc_i8_gemm_kernel(const int8_t* __restrict__ A, const float* __restrict__ Sa,
+                                                           const int8_t* __restrict__ W, const float* __restrict__ Sw,
+                                                           float* __restrict__ Y, int T, int N, int K, int ldy) {
+    __shared__ __align__(16) int8_t As[2][HI_BM][HI_BK];
+    __shared__ int32_t Ws4[2][HI_BK / 4][HI_BN];
+    __shared__ float Sas[2][HI_BM], Sws[2][HI_BN];
+    const int tx = threadIdx.x % 16, ty = threadIdx.x / 16;
+    const int row0 = blockIdx.y * HI_BM, col0 = blockIdx.x * HI_BN;
+    const int ar = threadIdx.x / 2, ak = (threadIdx.x % 2) * 16;
+    const int gr = row0 + ar, gc = col0 + ar;
+    const int nb = K / HI_BK;
+
+    int4 pa, pw;
+    pa = gr < T ? *reinterpret_cast<const int4*>(&A[(size_t) gr * K + ak]) : make_int4(0, 0, 0, 0);
+    pw = gc < N ? *reinterpret_cast<const int4*>(&W[(size_t) gc * K + ak]) : make_int4(0, 0, 0, 0);
+    *reinterpret_cast<int4*>(&As[0][ar][ak]) = pa;
+    { const int* const v = reinterpret_cast<const int*>(&pw); for (int g = 0; g < 4; ++g) Ws4[0][ak / 4 + g][ar] = v[g]; }
+    Sas[0][ar] = gr < T ? Sa[(size_t) gr * nb] : 0.0f;
+    Sws[0][ar] = gc < N ? Sw[(size_t) gc * nb] : 0.0f;
+
+    float acc[8][8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+#pragma unroll
+        for (int j = 0; j < 8; ++j) acc[i][j] = 0.0f;
+    __syncthreads();
+
+    int buf = 0;
+    for (int blk = 0;; ++blk) {
+        const bool more = blk + 1 < nb;
+        if (more) {
+            const int k1 = (blk + 1) * HI_BK;
+            pa = gr < T ? *reinterpret_cast<const int4*>(&A[(size_t) gr * K + k1 + ak]) : make_int4(0, 0, 0, 0);
+            pw = gc < N ? *reinterpret_cast<const int4*>(&W[(size_t) gc * K + k1 + ak]) : make_int4(0, 0, 0, 0);
+        }
+        int32_t part[8][8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+#pragma unroll
+            for (int j = 0; j < 8; ++j) part[i][j] = 0;
+#pragma unroll
+        for (int k4 = 0; k4 < HI_BK / 4; ++k4) {
+            int a[8], w[8];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) a[i] = *reinterpret_cast<const int*>(&As[buf][ty * 8 + i][k4 * 4]);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) w[j] = Ws4[buf][k4][tx + j * 16];
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+#pragma unroll
+                for (int j = 0; j < 8; ++j) part[i][j] = __dp4a(a[i], w[j], part[i][j]);
+        }
+        float sr[8], sc[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) sr[i] = Sas[buf][ty * 8 + i];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) sc[j] = Sws[buf][tx + j * 16];
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+#pragma unroll
+            for (int j = 0; j < 8; ++j) acc[i][j] += (float) part[i][j] * (sr[i] * sc[j]);
+        if (!more) break;
+        __syncthreads();
+        buf ^= 1;
+        *reinterpret_cast<int4*>(&As[buf][ar][ak]) = pa;
+        { const int* const v = reinterpret_cast<const int*>(&pw); for (int g = 0; g < 4; ++g) Ws4[buf][ak / 4 + g][ar] = v[g]; }
+        Sas[buf][ar] = gr < T ? Sa[(size_t) gr * nb + blk + 1] : 0.0f;
+        Sws[buf][ar] = gc < N ? Sw[(size_t) gc * nb + blk + 1] : 0.0f;
+        __syncthreads();
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int r = row0 + ty * 8 + i;
+        if (r >= T) continue;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int c = col0 + tx + j * 16;
+            if (c < N) Y[(size_t) r * ldy + c] = acc[i][j];
+        }
+    }
+}
+
+bool Gemm::hc_i8(const uint16_t* X, const uint16_t* X_lo, int64_t ldx, const void* W, const float* S, float* Y,
+                 int64_t T, int64_t N, int64_t K, int64_t ldy) {
+    if (T <= 0 || N <= 0 || K <= 0 || X == nullptr || W == nullptr || S == nullptr || Y == nullptr) return false;
+    if (K % 32 != 0) return false;
+    if (ldy <= 0) ldy = N;
+    static int8_t* xq = nullptr;
+    static float* xs = nullptr;
+    static int64_t cap_q = 0, cap_s = 0;
+    const int64_t need_q = T * K, need_s = T * (K / 32);
+    if (need_q > cap_q || need_s > cap_s) {
+        if (xq) { (void) cudaFree(xq); xq = nullptr; cap_q = 0; }
+        if (xs) { (void) cudaFree(xs); xs = nullptr; cap_s = 0; }
+        if (cudaMalloc((void**) &xq, (size_t) (need_q > cap_q ? need_q : cap_q)) != cudaSuccess ||
+            cudaMalloc((void**) &xs, (size_t) (need_s > cap_s ? need_s : cap_s) * sizeof(float)) != cudaSuccess) {
+            (void) cudaGetLastError();
+            if (xq) { (void) cudaFree(xq); xq = nullptr; }
+            if (xs) { (void) cudaFree(xs); xs = nullptr; }
+            cap_q = cap_s = 0;
+            return false;
+        }
+        cap_q = need_q > cap_q ? need_q : cap_q;
+        cap_s = need_s > cap_s ? need_s : cap_s;
+    }
+    const dim3 qgrid((unsigned) ((K / 32 + 7) / 8), (unsigned) T);
+    hc_i8_quant_kernel<<<qgrid, 256, 0, (cudaStream_t) stream_>>>(X, X_lo, ldx > 0 ? ldx : K, xq, xs, T, K);
+    if (cudaGetLastError() != cudaSuccess) { (void) cudaGetLastError(); return false; }
+    const dim3 grid((unsigned) ((N + HI_BN - 1) / HI_BN), (unsigned) ((T + HI_BM - 1) / HI_BM));
+    hc_i8_gemm_kernel<<<grid, HI_NT, 0, (cudaStream_t) stream_>>>(xq, xs, (const int8_t*) W, S, Y, (int) T, (int) N,
+                                                                 (int) K, (int) ldy);
+    if (cudaGetLastError() != cudaSuccess) { (void) cudaGetLastError(); return false; }
+    return true;
+}
+
 bool Gemm::hc_down(const uint16_t* X, const uint16_t* X_lo, int64_t ldx, const uint16_t* W, float* Y, int64_t T,
                    int64_t N, int64_t K, int64_t ldy) {
     if (T <= 0 || N <= 0 || K <= 0 || X == nullptr || W == nullptr || Y == nullptr) return false;
