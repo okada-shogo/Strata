@@ -307,6 +307,115 @@ __global__ void __launch_bounds__(NT) gemm_kernel_iq1s(const int8_t* __restrict_
     }
 }
 
+// ---- Q4_K: the dense format's own structure ----------------------------------------------------------------------
+// block_q4_K = { half d; half dmin; uint8 scales[12]; uint8 qs[128] } per 256 values: 8 sub-blocks of 32, each with a
+// 6-bit scale and a 6-bit min, and value = d*sc*q - dmin*m. The dot folds to
+//   sum(v*a) = d*sc * sum(q*a) - dmin*m * sum(a)
+// so the tile carries the nibbles and each 32-value block costs two scale multiplies plus the delta correction - the
+// structure that makes a per-32 format slower than raw int8, and the number this measures.
+struct Q4Block { uint16_t d, dmin; uint8_t scales[12]; uint8_t qs[128]; };   // 144 bytes, 256 values
+
+__device__ __forceinline__ void q4k_scale_min(int j, const uint8_t* q, int& d, int& m) {
+    if (j < 4) { d = q[j] & 63; m = q[j + 4] & 63; }
+    else {
+        d = (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4);
+        m = (q[j + 4] >> 4) | ((q[j] >> 6) << 4);
+    }
+}
+
+__global__ void __launch_bounds__(NT) gemm_kernel_q4k(const int8_t* __restrict__ A, const Q4Block* __restrict__ W,
+                                                      float* __restrict__ C, int M, int N, int K,
+                                                      const float* __restrict__ suma) {
+    __shared__ __align__(16) int8_t As[2][BM][BK];
+    __shared__ __align__(16) int8_t Ws[2][BN][BK];
+    __shared__ float Wsc[2][BN], Wmn[2][BN];
+    const int tx = threadIdx.x % 16, ty = threadIdx.x / 16;
+    const int row0 = blockIdx.y * BM, col0 = blockIdx.x * BN;
+    const int nb = K / 256, ns = K / BK;
+
+    auto stage = [&](int buf, int blk) {
+        {
+            const int ar = threadIdx.x / 2, ak = (threadIdx.x % 2) * 16;
+            const int gr = row0 + ar;
+            if (gr < M)
+                *reinterpret_cast<int4*>(&As[buf][ar][ak]) = *reinterpret_cast<const int4*>(&A[(size_t) gr * K + blk * BK + ak]);
+            else
+                *reinterpret_cast<int4*>(&As[buf][ar][ak]) = make_int4(0, 0, 0, 0);
+        }
+        for (int u = threadIdx.x; u < BN; u += NT) {   // a thread a column: one sub-block of 32 values
+            const int col = col0 + u;
+            if (col >= N) continue;
+            const Q4Block& b = W[(size_t) col * nb + (blk / 8)];
+            const int j = blk & 7;
+            const uint8_t* q = b.qs + (j >> 1) * 32;
+            const int shift = (j & 1) ? 4 : 0;
+            int sc = 0, mn = 0;
+            q4k_scale_min(j, b.scales, sc, mn);
+            const float d = __half2float(*reinterpret_cast<const __half*>(&b.d));
+            const float dm = __half2float(*reinterpret_cast<const __half*>(&b.dmin));
+            Wsc[buf][u] = d * (float) sc;
+            Wmn[buf][u] = dm * (float) mn;
+            for (int l = 0; l < 32; l += 4) {
+                int packed = 0;
+                for (int t = 0; t < 4; ++t) packed |= (int) ((q[l + t] >> shift) & 0xF) << (8 * t);
+                *reinterpret_cast<int*>(&Ws[buf][u][l]) = packed;
+            }
+        }
+    };
+    stage(0, 0);
+    __syncthreads();
+
+    float acc[8][8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+#pragma unroll
+        for (int j = 0; j < 8; ++j) acc[i][j] = 0.0f;
+    int buf = 0;
+    for (int blk = 0; blk < ns; ++blk) {
+        const bool more = blk + 1 < ns;
+        if (more) stage(buf ^ 1, blk + 1);
+        int32_t part[8][8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+#pragma unroll
+            for (int j = 0; j < 8; ++j) part[i][j] = 0;
+#pragma unroll
+        for (int k4 = 0; k4 < BK / 4; ++k4) {
+            int a[8], w[8];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) a[i] = *reinterpret_cast<const int*>(&As[buf][ty * 8 + i][k4 * 4]);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) w[j] = *reinterpret_cast<const int*>(&Ws[buf][tx + j * 16][k4 * 4]);
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+#pragma unroll
+                for (int j = 0; j < 8; ++j) part[i][j] = __dp4a(a[i], w[j], part[i][j]);
+        }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float su = suma[(size_t) (row0 + ty * 8 + i) * ns + blk];
+#pragma unroll
+            for (int j = 0; j < 8; ++j)
+                acc[i][j] += Wsc[buf][tx + j * 16] * (float) part[i][j] - Wmn[buf][tx + j * 16] * su;
+        }
+        if (more) {
+            __syncthreads();
+            buf ^= 1;
+            __syncthreads();
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int r = row0 + ty * 8 + i;
+        if (r >= M) continue;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int c = col0 + tx + j * 16;
+            if (c < N) C[(size_t) r * N + c] = acc[i][j];
+        }
+    }
+}
+
 int main(int argc, char** argv) {
     int M = 2300, N = 8192, K = 2048;
     bool check = false;
@@ -387,6 +496,42 @@ int main(int argc, char** argv) {
                         macs / s2 / 1e12, 100.0 * (macs / s2) / (lanes * 4.0 * clk_khz * 1e3));
             cudaFree(Cf);
             cudaFree(dsc);
+        }
+
+        if (std::getenv("DP4A_Q4K") != nullptr) {
+            const int ns = K / 32;
+            Q4Block* Wq = nullptr;
+            float* suma = nullptr;
+            CK(cudaMalloc(&Wq, (size_t) N * (K / 256) * sizeof(Q4Block)));
+            CK(cudaMalloc(&suma, (size_t) M * ns * sizeof(float)));
+            {
+                std::vector<Q4Block> hwq((size_t) N * (K / 256));
+                for (auto& b : hwq) {
+                    const __half d = __float2half(0.002f + 0.0005f * (float) (rng() % 100));
+                    const __half dm = __float2half(0.001f + 0.0005f * (float) (rng() % 100));
+                    std::memcpy(&b.d, &d, 2);
+                    std::memcpy(&b.dmin, &dm, 2);
+                    for (int i = 0; i < 12; ++i) b.scales[i] = (uint8_t) (rng() & 0xFF);
+                    for (int i = 0; i < 128; ++i) b.qs[i] = (uint8_t) (rng() & 0xFF);
+                }
+                std::vector<float> hs((size_t) M * ns);
+                for (auto& v : hs) v = (float) (int) (rng() % 2000) - 1000.0f;
+                CK(cudaMemcpy(Wq, hwq.data(), hwq.size() * sizeof(Q4Block), cudaMemcpyHostToDevice));
+                CK(cudaMemcpy(suma, hs.data(), hs.size() * sizeof(float), cudaMemcpyHostToDevice));
+            }
+            float* Cq = nullptr;
+            CK(cudaMalloc(&Cq, (size_t) M * N * sizeof(float)));
+            gemm_kernel_q4k<<<grid, NT>>>(A, Wq, Cq, M, N, K, suma);
+            CK(cudaDeviceSynchronize());
+            const auto t3 = std::chrono::steady_clock::now();
+            for (int r = 0; r < reps; ++r) gemm_kernel_q4k<<<grid, NT>>>(A, Wq, Cq, M, N, K, suma);
+            CK(cudaDeviceSynchronize());
+            const double s4 = std::chrono::duration<double>(std::chrono::steady_clock::now() - t3).count() / reps;
+            std::printf("q4k    : %d x %d x %d, %.2f ms, %.2f TMAC/s (%.1f %% of the peak above)\n", M, N, K, s4 * 1e3,
+                        macs / s4 / 1e12, 100.0 * (macs / s4) / (lanes * 4.0 * clk_khz * 1e3));
+            cudaFree(Wq);
+            cudaFree(suma);
+            cudaFree(Cq);
         }
 
         if (std::getenv("DP4A_IQ1S") != nullptr) {

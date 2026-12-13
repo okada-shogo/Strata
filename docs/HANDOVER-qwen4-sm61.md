@@ -467,3 +467,25 @@ and the MoE plumbing (16-expert groups, gather bounds, per-expert tiles) is a mu
 What did work, and is banked: `hc_i8` (the hyper-connection projections as int8 codes + dp4a) took
 `hc read: down+silu` 157 -> 100 ms and `hc read: up` 118 -> 75 ms, and the vectorised activation quantiser took
 prefill 928.24/927.42 -> **938.65 / 936.46 / 938.85** with identical ids.
+
+### Q4_K measured three ways: decode-inside-the-GEMM is the worst of them
+
+`DP4A_Q4K=1 ./dp4a_probe 2300 8192 2048`, real `block_q4_K` layout (144 bytes / 256 values, 6-bit scale AND min per
+sub-block, `v = d*sc*q - dmin*m` folded to `d*sc*sum(q*a) - dmin*m*sum(a)`):
+
+| variant | ms | TMAC/s |
+|---|---|---|
+| int8 codes, no scales | 4.21 | 9.16 |
+| int8 codes + one scale per 32 (pre-decoded) | 5.65 | **6.83** |
+| Q4_K decoded inside the GEMM (scale + min + nibble unpack) | 15.33 | 2.52 |
+| IQ1_S decoded inside the GEMM | 11.30 | 3.42 |
+| llama.cpp MMQ on Q4_K, in the engine | ~10.4 | 5.58 |
+
+The two decode-in-GEMM variants lose to MMQ. The reason is visible in the tiling: the weight tile is re-decoded by every
+row tile (18 CTAs at BM=128 for 2300 rows) and every column tile, so the decode cost is multiplied by the grid, while
+MMQ amortises its unpack over the 128 rows it keeps resident. **The 6.83 row is the one that matters**: codes already
+decoded to int8, with one scale per 32 values, beat MMQ by 1.22x on the same shape - which is exactly what `load_hc_q8`
++ `hc_i8` achieve for the hyper-connection projections (157 -> 100 ms).
+
+So the dense path's ~85 ms is reachable ONLY as a load-time (or per-layer scratch) repack of Q4_K to int8 codes plus
+scales, plus the min-term correction `-dmin*m*sum(a)` the GEMM must apply - not as a kernel that decodes on the fly.
