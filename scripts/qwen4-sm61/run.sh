@@ -36,6 +36,13 @@ export STRATA_PREFILL_COPY_EVENT_EVERY=4
 export STRATA_PF_SG_DOT=1
 export STRATA_PLE_COMPACT=1
 
+# STRATA_HC_REQ8 + STRATA_HC_I8: the hyper-connection projections are kept as int8 codes with one fp32 scale per 32
+# values (REQ8) and consumed by a dp4a GEMM on int8 activations (I8) instead of being expanded to bf16 for an FP32
+# product. Same batch: base 900.11/896.11, REQ8 alone 887.76 (the expand path is slower than the fp32 kernel it
+# displaces), REQ8+I8 928.24/927.42 with ids identical - hc read: down+silu 157 -> 121, hc read: up 118 -> 76 ms.
+export STRATA_HC_REQ8=1
+export STRATA_HC_I8=1
+
 # --kv int8 (KV=int8, the default here): prompt attention 241 -> 184 ms and prefill 877.51/874.14 ->
 # 894.82/898.25 tok/s with the SAME output ids (653 357 22 22 15 16401); decode 65.48 -> 66.37/66.59. It is a
 # narrower KV cache, so a quality-sensitive run should check KL rather than only the ids; --kv fp16 is the
