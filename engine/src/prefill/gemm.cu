@@ -1150,27 +1150,48 @@ __global__ void __launch_bounds__(256) hc_down_kernel(const uint16_t* __restrict
 // 7.38 TMAC/s on the down shape (256 x 8192) and 6.19 on the up shape (8192 x 256).
 __device__ __forceinline__ float hc_i8_bf16(const uint16_t h) { return __uint_as_float((uint32_t) h << 16); }
 
+// 4 threads a 32-value block, each loading 16 bytes (8 bf16) with one int4: the first version gave a whole warp to one
+// block with 32 scalar 2-byte loads and moved ~2.7 GB/s, which made the quantiser ~69 ms of the down projection's
+// 121 ms - more than the GEMM it feeds.
 __global__ void __launch_bounds__(256) hc_i8_quant_kernel(const uint16_t* __restrict__ X,
                                                           const uint16_t* __restrict__ X_lo, int64_t ldx,
                                                           int8_t* __restrict__ Xq, float* __restrict__ Sx,
                                                           int64_t T, int64_t K) {
-    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int64_t blk = (int64_t) blockIdx.x * 8 + warp;   // one warp a 32-value block
-    if (blk >= K / 32) return;
+    const int lane = threadIdx.x & 31;
+    const int g = threadIdx.x >> 2;                       // four threads a block, 64 blocks a CTA
+    const int64_t blk = (int64_t) blockIdx.x * 64 + g;
+    // no early return: every lane must reach the shuffles below, or the full-mask __shfl_xor_sync reads inactive
+    // lanes (undefined behaviour - it merely happens to work on this pre-Volta card, where the warp stays lockstep)
+    const bool ok = blk < K / 32;
     const int64_t row = (int64_t) blockIdx.y;
-    const int64_t k0 = blk * 32;
-    // the BF16x2 split (hi + lo) is summed here: the low part is below an int8's resolution, so one quantised copy is
-    // the same answer the two FP32 products reach to well inside their own rounding
-    const float v = hc_i8_bf16(X[row * ldx + k0 + lane]) +
-                    (X_lo != nullptr ? hc_i8_bf16(X_lo[row * ldx + k0 + lane]) : 0.0f);
-    float m = fabsf(v);
+    const int64_t k0 = ok ? blk * 32 + (int64_t) (lane & 3) * 8 : 0;
+    int4 h = make_int4(0, 0, 0, 0), l4 = make_int4(0, 0, 0, 0);
+    if (ok) {
+        h = *reinterpret_cast<const int4*>(&X[row * ldx + k0]);
+        if (X_lo != nullptr) l4 = *reinterpret_cast<const int4*>(&X_lo[row * ldx + k0]);
+    }
+    // the BF16x2 split (hi + lo) is summed here: the low part is below an int8's resolution
+    const uint16_t* const hp = reinterpret_cast<const uint16_t*>(&h);
+    const uint16_t* const lp = reinterpret_cast<const uint16_t*>(&l4);
+    float v[8], m = 0.0f;
 #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, off));
+    for (int i = 0; i < 8; ++i) {
+        v[i] = hc_i8_bf16(hp[i]) + (X_lo != nullptr ? hc_i8_bf16(lp[i]) : 0.0f);
+        m = fmaxf(m, fabsf(v[i]));
+    }
+    m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 1));     // the other three threads of this 32-value block
+    m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 2));
     const float s = m > 0.0f ? m * (1.0f / 127.0f) : 0.0f;
-    int q = s > 0.0f ? (int) lrintf(v / s) : 0;
-    q = q < -127 ? -127 : (q > 127 ? 127 : q);
-    Xq[row * K + k0 + lane] = (int8_t) q;
-    if (lane == 0) Sx[row * (K / 32) + blk] = s;
+    char q[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        int t = s > 0.0f ? (int) lrintf(v[i] / s) : 0;
+        q[i] = (char) (t < -127 ? -127 : (t > 127 ? 127 : t));
+    }
+    if (ok) {
+        *reinterpret_cast<int2*>(&Xq[row * K + blk * 32 + (int64_t) (lane & 3) * 8]) = *reinterpret_cast<int2*>(q);
+        if ((lane & 3) == 0) Sx[row * (K / 32) + blk] = s;
+    }
 }
 
 constexpr int HI_BM = 128, HI_BN = 128, HI_BK = 32, HI_NT = 256;
@@ -1282,7 +1303,7 @@ bool Gemm::hc_i8(const uint16_t* X, const uint16_t* X_lo, int64_t ldx, const voi
         cap_q = need_q > cap_q ? need_q : cap_q;
         cap_s = need_s > cap_s ? need_s : cap_s;
     }
-    const dim3 qgrid((unsigned) ((K / 32 + 7) / 8), (unsigned) T);
+    const dim3 qgrid((unsigned) ((K / 32 + 63) / 64), (unsigned) T);
     hc_i8_quant_kernel<<<qgrid, 256, 0, (cudaStream_t) stream_>>>(X, X_lo, ldx > 0 ? ldx : K, xq, xs, T, K);
     if (cudaGetLastError() != cudaSuccess) { (void) cudaGetLastError(); return false; }
     const dim3 grid((unsigned) ((N + HI_BN - 1) / HI_BN), (unsigned) ((T + HI_BM - 1) / HI_BM));

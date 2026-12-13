@@ -19,6 +19,7 @@
 #include <algorithm>
 
 #include <cuda_runtime.h>
+#include <cuda_fp16.h>
 
 #define CK(x)                                                                                                              \
     do {                                                                                                                   \
@@ -192,6 +193,120 @@ __global__ void __launch_bounds__(NT) gemm_kernel_scaled(const int8_t* __restric
     }
 }
 
+// ---- IQ1_S: does the expert format's DECODE survive the probe's tiling? ---------------------------------------------
+// block_iq1_s = { half d; uint8 qs[32]; uint16 qh[8] } per 256 values. A 32-value sub-block is four grid lookups:
+//   idx_l = qs32.byte[l] | ((qh >> 3*l) & 7) << 8     (l = 0..3, one uint64 each = 8 four-bit values)
+// and the value is v = d * sc * (nibble + delta) with sc = 2*((qh>>12)&7)+1 and delta = +-(1 -+ IQ1S_DELTA).
+// The dot sum(v*a) = d*sc * ( sum(nibble*a) + delta*sum(a) ), so the int8 tile carries the nibbles and the two
+// corrections are one scale and one delta*suma per sub-block - the same shape as hc_i8 with a decode in the load.
+// The grid is the real one, shared with the engine's ggml-common.h.
+constexpr int IQ_S = 256;   // super-block
+struct IqBlock { uint16_t d; uint8_t qs[32]; uint16_t qh[8]; };   // 50 bytes, 256 values
+
+__global__ void __launch_bounds__(NT) gemm_kernel_iq1s(const int8_t* __restrict__ A, const float* __restrict__ Sa,
+                                                       const IqBlock* __restrict__ W, float* __restrict__ C,
+                                                       int M, int N, int K, const float* __restrict__ suma,
+                                                       const unsigned long long* __restrict__ dgrid) {
+    __shared__ __align__(16) int8_t As[2][BM][BK];
+    __shared__ __align__(16) int8_t Ws[2][BN][BK];
+    __shared__ float Wsc[2][BN], Wdl[2][BN];
+    const int tx = threadIdx.x % 16, ty = threadIdx.x / 16;
+    const int row0 = blockIdx.y * BM, col0 = blockIdx.x * BN;
+    const int nb = K / IQ_S;                      // super-blocks a row
+    const int ns = K / BK;                        // 32-value sub-blocks a row
+
+    // decode sub-block `blk` of column c into Ws[buf][?][0..31]; 8 threads a block (4 grid lookups each pair)
+    auto decode = [&](int buf, int blk) {
+        {
+            const int ar = threadIdx.x / 2, ak = (threadIdx.x % 2) * 16;
+            const int gr = row0 + ar;
+            if (gr < M)
+                *reinterpret_cast<int4*>(&As[buf][ar][ak]) =
+                    *reinterpret_cast<const int4*>(&A[(size_t) gr * K + blk * BK + ak]);
+            else
+                *reinterpret_cast<int4*>(&As[buf][ar][ak]) = make_int4(0, 0, 0, 0);
+        }
+        // 128 columns x 4 lookups = 512 units for 256 threads: two units a thread
+        for (int u = threadIdx.x; u < BN * 4; u += NT) {
+            const int c = u >> 2, l = u & 3;
+            const int col = col0 + c;
+            if (col >= N) continue;
+            const IqBlock& b = W[(size_t) col * nb + (blk / (IQ_S / BK))];
+            const int sub = blk % (IQ_S / BK);            // which 32-value sub-block inside the 256
+            // the block is 50 bytes with 2-byte alignment: a uint32 read of qs is misaligned when sub is odd
+            const uint32_t qs32 = (uint32_t) b.qs[sub * 4] | ((uint32_t) b.qs[sub * 4 + 1] << 8) |
+                                  ((uint32_t) b.qs[sub * 4 + 2] << 16) | ((uint32_t) b.qs[sub * 4 + 3] << 24);
+            const uint16_t qh = b.qh[sub / 2];            // two sub-blocks a qh
+            const int shift = 3 * (l + 4 * (sub & 1));
+            const int idx = (int) ((qs32 >> (8 * l)) & 0xFF) | (((qh >> shift) & 7) << 8);
+            const uint64_t g = dgrid[idx];
+            for (int i = 0; i < 4; ++i) Ws[buf][c][l * 4 + i] = (int8_t) ((g >> (8 * i)) & 0xF);
+            for (int i = 0; i < 4; ++i) Ws[buf][c][16 + l * 4 + i] = (int8_t) ((g >> (32 + 8 * i)) & 0xF);
+            if (l == 0) {
+                const uint16_t q = b.qh[sub / 2];
+                const float d = __half2float(*reinterpret_cast<const __half*>(&b.d));
+                Wsc[buf][c] = d * (float) (2 * ((q >> 12) & 7) + 1);
+                Wdl[buf][c] = (q & 0x8000) ? -(1.0f + 0.125f) : -(1.0f - 0.125f);
+            }
+        }
+    };
+    decode(0, 0);
+    __syncthreads();
+
+    float acc[8][8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+#pragma unroll
+        for (int j = 0; j < 8; ++j) acc[i][j] = 0.0f;
+    int buf = 0;
+    for (int blk = 0; blk < ns; ++blk) {
+        const bool more = blk + 1 < ns;
+        if (more) decode(buf ^ 1, blk + 1);           // the next tile decodes under this one's arithmetic
+        int32_t part[8][8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+#pragma unroll
+            for (int j = 0; j < 8; ++j) part[i][j] = 0;
+#pragma unroll
+        for (int k4 = 0; k4 < BK / 4; ++k4) {
+            int a[8], w[8];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) a[i] = *reinterpret_cast<const int*>(&As[buf][ty * 8 + i][k4 * 4]);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) w[j] = *reinterpret_cast<const int*>(&Ws[buf][tx + j * 16][k4 * 4]);
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+#pragma unroll
+                for (int j = 0; j < 8; ++j) part[i][j] = __dp4a(a[i], w[j], part[i][j]);
+        }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float su = suma[(size_t) (row0 + ty * 8 + i) * ns + blk];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const float s = Wsc[buf][tx + j * 16];
+                acc[i][j] += s * ((float) part[i][j] + Wdl[buf][tx + j * 16] * su);
+            }
+        }
+        // A tile is loaded once for the whole layer (it does not change per block): keep it resident.
+        if (more) {
+            __syncthreads();
+            buf ^= 1;
+            __syncthreads();
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int r = row0 + ty * 8 + i;
+        if (r >= M) continue;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int c = col0 + tx + j * 16;
+            if (c < N) C[(size_t) r * N + c] = acc[i][j];
+        }
+    }
+}
+
 int main(int argc, char** argv) {
     int M = 2300, N = 8192, K = 2048;
     bool check = false;
@@ -272,6 +387,49 @@ int main(int argc, char** argv) {
                         macs / s2 / 1e12, 100.0 * (macs / s2) / (lanes * 4.0 * clk_khz * 1e3));
             cudaFree(Cf);
             cudaFree(dsc);
+        }
+
+        if (std::getenv("DP4A_IQ1S") != nullptr) {
+            const int ns = K / 32;
+            IqBlock* Wq = nullptr;
+            float* suma = nullptr;
+            unsigned long long* dgrid = nullptr;
+            CK(cudaMalloc(&Wq, (size_t) N * (K / IQ_S) * sizeof(IqBlock)));
+            CK(cudaMalloc(&suma, (size_t) M * ns * sizeof(float)));
+            CK(cudaMalloc(&dgrid, 2048 * sizeof(unsigned long long)));
+            {
+                std::vector<IqBlock> hwq((size_t) N * (K / IQ_S));
+                for (auto& b : hwq) {
+                    uint16_t d = 0;
+                    const float df = 0.001f + 0.001f * (float) (rng() % 100);
+                    __half hd = __float2half(df);
+                    std::memcpy(&d, &hd, 2);
+                    b.d = d;
+                    for (int i = 0; i < 32; ++i) b.qs[i] = (uint8_t) (rng() & 0xFF);
+                    for (int i = 0; i < 8; ++i) b.qh[i] = (uint16_t) (rng() & 0xFFFF);
+                }
+                std::vector<float> hs((size_t) M * ns);
+                for (auto& v : hs) v = (float) (int) (rng() % 2000) - 1000.0f;
+                std::vector<unsigned long long> hg(2048);
+                for (auto& v : hg) v = ((unsigned long long) rng() << 32) ^ rng();
+                CK(cudaMemcpy(Wq, hwq.data(), hwq.size() * sizeof(IqBlock), cudaMemcpyHostToDevice));
+                CK(cudaMemcpy(suma, hs.data(), hs.size() * sizeof(float), cudaMemcpyHostToDevice));
+                CK(cudaMemcpy(dgrid, hg.data(), hg.size() * sizeof(unsigned long long), cudaMemcpyHostToDevice));
+            }
+            float* Ciq = nullptr;
+            CK(cudaMalloc(&Ciq, (size_t) M * N * sizeof(float)));
+            gemm_kernel_iq1s<<<grid, NT>>>(A, nullptr, Wq, Ciq, M, N, K, suma, dgrid);
+            CK(cudaDeviceSynchronize());
+            const auto t2 = std::chrono::steady_clock::now();
+            for (int r = 0; r < reps; ++r) gemm_kernel_iq1s<<<grid, NT>>>(A, nullptr, Wq, Ciq, M, N, K, suma, dgrid);
+            CK(cudaDeviceSynchronize());
+            const double s3 = std::chrono::duration<double>(std::chrono::steady_clock::now() - t2).count() / reps;
+            std::printf("iq1s   : %d x %d x %d, %.2f ms, %.2f TMAC/s (%.1f %% of the peak above)\n", M, N, K, s3 * 1e3,
+                        macs / s3 / 1e12, 100.0 * (macs / s3) / (lanes * 4.0 * clk_khz * 1e3));
+            cudaFree(Wq);
+            cudaFree(suma);
+            cudaFree(dgrid);
+            cudaFree(Ciq);
         }
 
         if (check) {

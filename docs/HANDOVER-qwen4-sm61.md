@@ -445,3 +445,25 @@ this file assumed raw int8 and is withdrawn.
 This is what "close to the hardware limit" looks like for this card and this format: not 15 TMAC/s (that is a register
 loop with no memory and no scales), but ~6.5 for a per-32-scaled 4-bit GEMM, of which llama.cpp's MMQ already delivers
 5.58.
+
+### The expert GEMM, measured: an IQ1_S decode+dot in the probe is SLOWER than the MMQ it would replace
+
+`DP4A_IQ1S=1 ./dp4a_probe 2300 8192 2048` decodes the real block layout (50-byte blocks, four `iq1s_grid_gpu` lookups a
+32-value sub-block, `v = d*sc*(nibble + delta)` folded into `d*sc*(sum(nibble*a) + delta*sum(a))`) into the same
+bank-conflict-free int8 tile the other kernels use:
+
+| kernel | ms | TMAC/s |
+|---|---|---|
+| int8, no scales | 4.12 | 9.37 |
+| int8 + one scale per 32 values | 5.58 | **6.92** |
+| IQ1_S decode + dot + scale/delta per sub-block | 11.30 | **3.42** |
+| the engine's MMQ on the expert path, at 100 % tile fill | - | ~4.94 |
+
+So the decode costs as much as the dot, and the probe at *full* fill is below what llama.cpp already achieves at 64 %
+fill. Improving the store pattern (one int32 a group instead of eight byte stores) buys maybe 1.3x - parity, not a win -
+and the MoE plumbing (16-expert groups, gather bounds, per-expert tiles) is a much larger integration than `hc_i8` was.
+**This lead is closed by measurement**, with the same shape of answer the Q4_K question got.
+
+What did work, and is banked: `hc_i8` (the hyper-connection projections as int8 codes + dp4a) took
+`hc read: down+silu` 157 -> 100 ms and `hc read: up` 118 -> 75 ms, and the vectorised activation quantiser took
+prefill 928.24/927.42 -> **938.65 / 936.46 / 938.85** with identical ids.
