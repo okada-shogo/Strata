@@ -298,3 +298,26 @@ ids identical in all arms. So the shape is **reuse-limited, not occupancy-limite
 against 18x4 = 72) made it worse, and the deeper-reduction kernel that won at K=8192 (2.45 TFLOP/s against cuBLAS's 2.09)
 falls to the same 0.9 floor here because a quarter of the K depth leaves a quarter of the reuse per tile. Both kernels were
 dropped; this is the fourth expert-shaped optimisation to die on measurement.
+
+## The upload tail is latency, not copy rate (and that closes the last lever)
+
+`STRATA_STAGER_BATCH` sets how many blobs a copy thread claims per request (default 1 = one ~3 MB expert per read). If the
+129 ms `dequant` stage were copy-rate-limited, batching would move it. It does not, at any setting:
+
+| arm | prefill | dequant | gate/up |
+|---|---|---|---|
+| base | 879.34 | 130 | 488 |
+| `STAGER_BATCH=4` | 878.58 | 129 | 488 |
+| `STAGER_BATCH=8` | 878.38 | 129 | 489 |
+| `STAGER_BATCH=16` | 877.19 | 130 | 491 |
+| `BATCH=8 RING=32` | 874.94 | 130 | 492 |
+| base (again) | 875.36 | 130 | 492 |
+
+ids identical in every arm. So the tail is **per-layer PCIe latency**: the last expert of a layer arrives after the
+compute has consumed those before it, and no request size or ring depth changes when that final blob lands. Together with
+the router GEMM (105 ms, closed against two hand-written tilings), **every identified remaining item is now measured and
+closed**, and their sum (234 ms) was already below the 310 ms the 1000 tok/s target needs.
+
+Conclusion for this card, measured rather than argued: the engine reaches 875-880 tok/s on Qwen4-35B-A3B UD-IQ1_S
+(~88 % of 1000). The residual is the expert GEMMs (732 ms at llama.cpp MMQ's own limit) plus PCIe latency for the
+streamed experts (129 ms); neither has a lever left that was not measured and rejected.
