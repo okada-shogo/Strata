@@ -13,6 +13,9 @@ cd "$HOME"
 export CUDA_DEVICE_ORDER=PCI_BUS_ID STRATA_NO_ARENA_THP=1
 # The grouped quantized expert kernels: on sm_61 they beat the dequantise-to-fp16 path for wide groups.
 export STRATA_PF_FEWROWS=1
+# The dense projections (gdn qkv/gate, qsa proj, ssm_out) are Q4_K in a UD pack: dp4a MMQ instead of
+# dequantise-to-FP16 + cuBLAS.  Measured 2300 tok, chunk 8192: 658 -> 817 tok/s, same output ids.
+export STRATA_DENSE_MMQ=1 STRATA_MMQ_KQ=1
 
 # A native (IQ) pack is refused unless --native, --spec >= 2, --expert-profile and --prefill are given.
 exec "$B" --pack "$PACK" \

@@ -168,6 +168,14 @@ macro(strata_cuda_pf_own)
     endif()
     target_link_libraries(strata_prefill PUBLIC strata_pf_own)
     target_compile_definitions(strata_prefill PUBLIC STRATA_PREFILL_FUSED=1)
+    # the dense projections (gdn qkv/gate, qsa proj, ssm_out, ff) may take the MMQ product when
+    # STRATA_DENSE_MMQ=1: gemm.cu's native_mmq, HIP-only until now because this macro was a CMake option the
+    # 0.2.16 MMQ removal deleted. The guards in gemm.cu are widened with it.
+    target_compile_definitions(strata_prefill PRIVATE STRATA_PREFILL_MMQ=1)
+    # The dense weights of a Q4_K/Q5_K/Q6_K/Q5_1 pack are K-quants: mmq::supported() lists them only under this
+    # macro (moe_mmq.cu), and their tiles are the q4_k/q5_k/q6_k/q5_1 instances the glob above already compiles.
+    # At runtime STRATA_MMQ_KQ=1 opens them (kq_ok()).
+    target_compile_definitions(strata_pf_own PRIVATE STRATA_MMQ_KQUANTS=1)
     set(_strata_pf_tests_lib strata_pf_own)
     message(STATUS "Strata: Strata's own prompt kernels and the FP16 path")
 endmacro()

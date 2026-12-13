@@ -22,7 +22,6 @@
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/quant/types.hpp"
 #include "strata/prefill/fewrows.hpp"
-#include "strata/kernels/iq1s_tile.hpp"
 #include "strata/prefill/gp100_prompt_default.hpp"
 #if defined(STRATA_HAVE_DFLASH2)
 #include "strata/kernels/dflash2.hpp"
@@ -8351,22 +8350,6 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             if (lay.native) {
                                 // plan v0.3 P6: a native pack's layer, dequantized by llama.cpp's own formulas
                                 const auto& f = lay.fmt[(size_t) l];
-                                if (!had_gu && !had_d && strata::kernels::iq1s_tile_wanted(f.gu_type)) {
-                                    // sm_61 (STRATA_IQ1S_TILE=1): gate/up and SwiGLU on the IQ1_S dp4a tile, replacing
-                                    // the gate/up dequantise-to-fp16 + cuBLAS GEMM (the two-thirds of the expert's work
-                                    // the tile covers).  The routed experts of this pack are IQ1_S gate/up with an
-                                    // IQ2_XXS down, so the down projection stays on the engine's path below.
-                                    const int64_t o0 = m.off[(size_t) e], ne = m.cnt[(size_t) e];
-                                    pt.mark(kPfGemmGU, cs);
-                                    strata::kernels::iq1s_gate_up_tile(blob_dev, f.up_off, m.Xs + o0 * N, ne,
-                                                                       m.Hh + o0 * kFF, N, kFF, (void*) cs);
-                                    strata::kernels::iq_dequant_f16(f.d_type, blob_dev + f.down_off, f.n_embd * f.n_ff,
-                                                                    m.dq_d[q], m.cs, nullptr);
-                                    if (slot >= 0) { cudaEventRecord(m.used[slot], m.cs); m.used_of[slot] = slot; }
-                                    pt.mark(kPfGemmD, cs);
-                                    m.gemm.f16(m.Hh + o0 * kFF, m.dq_d[q], m.Dm + o0 * N, ne, N, kFF);
-                                    return true;
-                                }
                                 constexpr int kNvfp4 = (int) strata::quant::Type::NVFP4;
                                 strata::kernels::iq_dequant_gu_f16(f.gu_type, blob_dev, blob_dev + f.up_off, f.n_ff, f.n_embd,
                                                                    m.dq_gu[q], m.cs,

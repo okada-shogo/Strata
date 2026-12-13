@@ -113,7 +113,7 @@ __global__ void __launch_bounds__(128) swiglu_quant_kernel(const float* __restri
 }
 #endif
 
-#if defined(__HIPCC__)   // #820: only the HIP dense-MMQ path (Gemm::native_mmq) uses these two
+#if 1   // dense-MMQ helpers: Gemm::native_mmq (gemm.cu) uses these two on CUDA as well since the dp4a tiles run on sm_61
 __global__ void f16_to_f32_kernel(const uint16_t* __restrict__ x, float* __restrict__ y, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) y[i] = __half2float(__ushort_as_half(x[i]));
@@ -601,7 +601,7 @@ void swiglu_quant(const float* gu, void* hq, int64_t rows, bool interleaved, voi
 #endif
 }
 
-#if defined(__HIPCC__)
+#if 1   // ... and their wrappers, on every backend the dense-MMQ path is built for
 void f16_to_f32(const uint16_t* x, float* y, int64_t n, void* stream) {
     if (n <= 0) return;
     f16_to_f32_kernel<<<blocks(n), 256, 0, (cudaStream_t) stream>>>(x, y, n);

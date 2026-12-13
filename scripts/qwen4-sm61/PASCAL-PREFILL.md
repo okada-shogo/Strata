@@ -265,3 +265,41 @@ removes the MMQ sources again.
 1000 tok/s needs 2300 ms of prompt work; this is 3357 ms. The expert half that MMQ halved is now 29 % of the timeline,
 and the dense half (~2380 ms) is larger than the entire 1000 tok/s budget on its own. The remaining 2x is the dense
 prompt path - `gdn` projections, QSA projections/attention, hyper-connections, router - not the experts.
+
+## The dense half, first lever: the projections were Q4_K all along (658 -> 817 tok/s)
+
+`Gemm::native_mmq` (the dense dp4a product) existed but could not run, for three separate reasons, each a leftover of
+the 0.2.16 MMQ removal:
+
+1. it was compiled only under `#if defined(STRATA_PREFILL_MMQ) && defined(__HIPCC__)`, and `STRATA_PREFILL_MMQ` was a
+   CMake option that 0.2.16 deleted - so on CUDA the code did not exist at all;
+2. `mmq::f16_to_f32` / `mmq::set_bounds` (its two helpers in `moe_mmq.cu`) were behind a `#if defined(__HIPCC__)`
+   guard of their own, so even compiled it would not link;
+3. `mmq::supported()` lists the K-quant tiles (Q4_K, Q5_K, Q5_1, Q6_K) only under `STRATA_MMQ_KQUANTS`, another
+   deleted option - and a UD-IQ1_S pack's **dense** projections are Q4_K, while its experts are IQ1_S/IQ2_XXS, so the
+   expert work alone could never reach them.
+
+All three are one line each in `engine/cmake/backends/cuda.cmake` (`STRATA_PREFILL_MMQ=1` on `strata_prefill`,
+`STRATA_MMQ_KQUANTS=1` on `strata_pf_own`) plus widening the guards in `gemm.cu` and `moe_mmq.cu`. At runtime
+`STRATA_DENSE_MMQ=1` asks for it and `STRATA_MMQ_KQ=1` opens the K-quant tiles (`kq_ok()`).
+
+Measured on the 1080, 2300 tokens, chunk/ctx 8192, `STRATA_PF_FEWROWS=1`, `kFewRows=32`:
+
+| | base (experts on MMQ) | + dense MMQ (K-quants) |
+|---|---|---|
+| prefill | 657.9 tok/s | **816.9 tok/s** |
+| decode 64 | 73.4 tok/s | 73.3 tok/s |
+| GPU timeline | 3496 ms | **2679 ms** |
+| gdn (qkv+gate) | 741 | 311 |
+| qsa proj | 260 | 128 |
+| gdn out proj | 189 | 109 |
+
+Output ids are identical to the base run (`653 357 22 22 15 16401 24460 ...`), which matters here: MMQ quantises the
+activations to q8_1, so an identical greedy continuation is a real check that the new products are sane, not just fast.
+
+What is left in the 2679 ms: experts 938 (gemm gate/up 518, down 256, dequant 129, combine 35), hyper-connections 557
+(write 109, read down+silu 184, up 114, inject 90, mix 60), qsa attn 314, gdn 311, router 113, gdn out 109. 1000 tok/s
+needs ~2300 ms, so the remaining 2x is now hyper-connections + attention + the expert GEMMs, in that order of size.
+
+Reproduction: `scripts/qwen4-sm61/run.sh` sets both variables; a bare engine run needs
+`STRATA_DENSE_MMQ=1 STRATA_MMQ_KQ=1` in the environment.
