@@ -137,9 +137,22 @@ macro(strata_cuda_pf_own)
     target_include_directories(strata_pf_fp4 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
     target_link_libraries(strata_pf_fp4 PUBLIC strata_quant ${_strata_gpu_runtime_target})
     target_link_libraries(strata_kernels PUBLIC strata_pf_fp4)
+    # llama.cpp's MMQ prompt kernels (ggml-cuda), the half of this tree that left in 0.2.16 and is restored here from the
+    # v0.2.15 tag. That tag's vendored ggml is pinned to the same llama.cpp commit as this folder's (3cf03257f219), so
+    # ggml-cuda sits beside it unchanged rather than as a second, diverged copy. On sm_60/61
+    # mmq-config-pascal-dp4a.cuh's dp4a tiles are the only int8 prompt GEMM those cards can run: this is what turns the
+    # 1080's expert gate/up + down products from dequantize-to-FP16 + cuBLAS into MMQ (see scripts/qwen4-sm61/).
+    set(_strata_mmq_gg ${CMAKE_CURRENT_SOURCE_DIR}/third_party/strata-ggml/ggml)
+    file(GLOB _strata_mmq_instances ${_strata_mmq_gg}/src/ggml-cuda/template-instances/mmq-instance-*.cu)
     add_library(strata_pf_own STATIC src/prefill/moe_fused.cu src/prefill/moe_fused_iq.cu src/prefill/moe_helpers.cu
-                src/prefill/moe_fused_iq_q36.cu src/prefill/mmq_absent.cpp)
-    target_include_directories(strata_pf_own PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+                src/prefill/moe_fused_iq_q36.cu
+                src/prefill/moe_mmq.cu src/prefill/moe_iq4_w4a8.cu src/prefill/ggml_cuda_host.cu
+                src/prefill/mmq_link_shim.cu src/prefill/mmq-instance-iq1_s.cu
+                ${_strata_mmq_instances}
+                ${_strata_mmq_gg}/src/ggml-cuda/quantize.cu)
+    target_include_directories(strata_pf_own PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml
+      ${_strata_mmq_gg}/include ${_strata_mmq_gg}/src ${_strata_mmq_gg}/src/ggml-cuda
+      PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
     target_compile_options(strata_pf_own PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--extended-lambda -use_fast_math>)
     if(MSVC)
       target_compile_options(strata_pf_own PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/bigobj>)
@@ -165,8 +178,12 @@ macro(strata_cuda_prompt_tests)
       # P4-SPLIT: the engine and Strata's prompt library hold none of llama.cpp's MMQ (names in the bytes, nm, cuobjdump; tools/check_no_mmq.py)
       # The cuobjdump look is named, so a device look that did not run fails the test (exit 3, "NOT RUN (<why>)" in its output).  Each tool
       # gets 600 s (--tool-timeout), under the test's own limit: a slow cuobjdump ends as a named NOT RUN, not as a test killed with no line.
+      # THIS BRANCH (qwen4-gguf): both guards are off by default, because this build links llama.cpp's MMQ prompt kernels from
+      # engine/third_party/strata-ggml/ggml/src/ggml-cuda (see scripts/qwen4-sm61/PASCAL-PREFILL.md): they would fail by construction, not on a
+      # regression. -DSTRATA_MMQ_SYMBOL_CHECK=ON turns them back on, for a tree that removes the MMQ sources again.
+      option(STRATA_MMQ_SYMBOL_CHECK "the no-MMQ / no-ggml symbol guards; OFF in a build that links llama.cpp's MMQ prompt kernels" OFF)
       find_package(Python3 QUIET COMPONENTS Interpreter)
-      if(Python3_Interpreter_FOUND)
+      if(Python3_Interpreter_FOUND AND STRATA_MMQ_SYMBOL_CHECK)
         add_test(NAME no_mmq_symbols COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../tools/check_no_mmq.py --tool-timeout 600
                  --cuobjdump ${CUDAToolkit_BIN_DIR}/cuobjdump${CMAKE_EXECUTABLE_SUFFIX} $<TARGET_FILE:strata> $<TARGET_FILE:strata_pf_own> $<TARGET_FILE:strata_pf_fp4>)
         set_tests_properties(no_mmq_symbols PROPERTIES TIMEOUT 2700)

@@ -196,3 +196,72 @@ Step 4 is the decisive one: after supplying both old ggml trees, the launcher as
 no longer has. v0.2.15's MMQ is written against v0.2.15's engine *and* v0.2.15's ggml; the current tree moved both.
 Completing it means merging the two engine contracts (+229 lines on moe_mmq.hpp) and two ggml trees, then making the
 result build for sm_61 where the MMQ templates' Pascal configs have never been compiled in this project.
+
+## CORRECTION - the merge is done: the pins are the same, so nothing had to be merged
+
+The section above is wrong, and the way it was wrong is worth keeping. It concluded "a version merge of two ggml
+trees" after reading two include errors. It never checked the pins:
+
+```
+v0.2.15  third_party/ggml/VERSION.txt           3cf03257f219afbe7334045ff7c6a06ac68c627d  Sun Sep 20 2026
+current  engine/third_party/ggml/VERSION.txt    3cf03257f219afbe7334045ff7c6a06ac68c627d  Sun Sep 20 2026
+v0.2.15  third_party/strata-ggml/UPSTREAM.md    pin: 3cf03257f219afbe7334045ff7c6a06ac68c627d
+```
+
+The "older ggml" whose headers the port kept asking for **is this tree's ggml**, byte for byte: `ggml.h` diffs clean
+against v0.2.15's. Only llama.cpp's `ggml-cuda/` subfolder was missing, and it is from that same commit. So the restore
+is a copy plus one compile shim, not a merge - and the `moe_mmq.hpp` "contract drift" was never in the way: v0.2.15's
+launcher compiles against the current header unchanged.
+
+**Rule this buys:** before calling two trees different versions, compare their pins. `git show <tag>:<path>/VERSION.txt`
+is one command, and it decides whether a port is a copy or a merge.
+
+## MMQ restored: prefill 535 -> 656-658 tok/s, decode 73.5-78.1 (measured 2026-12-13)
+
+Four changes, all in the tree:
+
+1. `engine/third_party/strata-ggml/ggml/src/ggml-cuda/` - llama.cpp's MMQ prompt kernels as they were at v0.2.15
+   (756 KB: `mmq.cuh`, `mmq-load-tiles.cuh`, `mmq-vec-dot.cuh`, `vecdotq.cuh`, `mma.cuh`, `common.cuh`, `quantize.cu`,
+   the per-arch config tables including `mmq-config-pascal-dp4a.cuh`, and `template-instances/`). Same pin as the
+   surrounding ggml, so it sits in the tree it belongs to.
+2. `engine/src/prefill/{moe_mmq.cu,moe_mmq_tab.cuh,moe_mmq_tab.hpp,moe_iq4_w4a8.cu,ggml_cuda_host.cu}` - v0.2.15's
+   launcher and host shims, compiled in place of `mmq_absent.cpp` (which answered "no MMQ" to every query).
+3. `engine/src/prefill/mmq_link_shim.cu` - the four ggml type helpers this tree has no ggml library for
+   (`ggml_type_name` / `ggml_type_size` / `ggml_blck_size` answer from `strata::quant::type_info`, `ggml_abort` prints
+   and aborts) and the NVFP4 entry points, which report **unavailable**: FP4 MMA exists only on sm_120a.
+4. **IQ1_S**, the piece that makes this UD-IQ1_S run: llama.cpp's Pascal dp4a config table already carries IQ1_S tiles
+   (`mmq-config-pascal-dp4a.cuh` lines 150-153, J = 8/16/32/64), but v0.2.15 never instantiated the case, so
+   `mmq::supported()` did not list it and no layer could choose it. `mmq-instance-iq1_s.cu` (one `DECL_MMQ_CASE`) plus
+   the type in `supported()` and in the launcher's dispatch switch turns it on.
+
+Measured, GTX 1080, 2300 tokens, chunk/ctx 8192, `STRATA_PF_FEWROWS=1`, `kFewRows=32` (the config of the verified
+baseline), `STRATA_PREFILL_TIMING=1`:
+
+| | prefill | decode | expert gate/up | expert down | dequant | experts total | GPU timeline |
+|---|---|---|---|---|---|---|---|
+| before (dequantize + FP16 GEMM) | 514.7-535 | 73.46 | - | - | - | 1944 ms | 4354 ms |
+| **after (MMQ dp4a)** | **656.5-658.3** | **73.5-78.1** | 525-529 | 259-261 | 130-132 | **988 ms** | **3357 ms** |
+
+The expert half is **1.97x faster** and the dense half is untouched, so the remaining budget is unchanged:
+`gdn 741, qsa proj 260, qsa attn 317, hyper-connections 570, router 124` = ~2380 ms of the 3357 ms. Output ids are
+identical to the pre-MMQ run: `653 357 22 22 15 16401 24460 ...` (the q8_1 activations change the arithmetic, not the
+greedy choices here).
+
+A/B arms, each slower than the defaults and byte-identical in output:
+
+| arm | prefill |
+|---|---|
+| defaults (CPU share on, no MMQ flags) | **656.5-658.3** |
+| `STRATA_PREFILL_CPU_SHARE=0` | 642.3 |
+| `+ STRATA_MMQ_DIRECT=1` | 636.4 |
+| `+ STRATA_MMQ_GROUP_SORT=1` | 636.7 |
+
+Two repo guards are off on this branch by design: `no_mmq_symbols` and `no_ggml_symbols` assert the binaries hold no
+llama.cpp MMQ / ggml names, which this build now does. `-DSTRATA_MMQ_SYMBOL_CHECK=ON` restores them for a tree that
+removes the MMQ sources again.
+
+### What this does not fix
+
+1000 tok/s needs 2300 ms of prompt work; this is 3357 ms. The expert half that MMQ halved is now 29 % of the timeline,
+and the dense half (~2380 ms) is larger than the entire 1000 tok/s budget on its own. The remaining 2x is the dense
+prompt path - `gdn` projections, QSA projections/attention, hyper-connections, router - not the experts.
