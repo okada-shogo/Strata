@@ -379,7 +379,7 @@ accumulators a thread, a shared-memory tree reduce. Measured at 2300 tokens:
 | | inject | prefill |
 |---|---|---|
 | cuBLAS N=4 | 90 ms | 837.7 tok/s |
-| **hc_inject** | **44 ms** | **846.6 tok/s** |
+| **hc_inject** | **44 ms** | **846.6 / 842.3 / 850.0 / 850.7 tok/s** (four runs, inject 44 ms every time) |
 
 Same output ids (`653 357 22 22 15 16401 ...`). The kernel is bandwidth-bound as written (~170 GB/s counting the
 weight rows each block re-reads from L2); taking several token rows a block would cut that traffic about 4x and is the
