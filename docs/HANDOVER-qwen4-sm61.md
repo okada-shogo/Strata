@@ -425,3 +425,23 @@ So the engine's dense path (5.58 TMAC/s on Q4_K) is not at the card's limit and 
 either. What has NOT been shown: that a Q4_K version of this kernel keeps the rate - K-quants carry a per-32 min term
 (`w = d*q - dmin*m`) that plain int8 does not, and llama.cpp's MMQ pays for the second accumulator. The measured headroom
 is real; carrying it into the engine is the open work.
+
+### The 9 TMAC/s does not survive quantization: 6.84 with one scale per 32 values, and Q4_K needs two
+
+`gemm_kernel_scaled` is the same tiling with the int32 partial reset every 32-value K block and applied with one FMA per
+output per block - exactly what any per-32 quantized format costs, and what raw int8 does not pay:
+
+| kernel | ms | TMAC/s |
+|---|---|---|
+| raw int8, 128x128 x 8x8, bank-conflict-free | 4.09 | **9.43** |
+| + one scale per 32-value block (float accumulate) | 5.64 | **6.84** |
+| llama.cpp MMQ, Q4_K (one scale AND one min term per 32, 6-bit scale unpack) | ~10.4 | 5.58 |
+
+So the quantization structure itself costs ~27 % of the rate, and Q4_K wants a second term on top. The realistic ceiling
+for a hand-written Q4_K kernel here is ~6.0-6.5 TMAC/s against MMQ's 5.58 - **a 7-15 % gain on the dense path, worth
+roughly 40-80 ms, not the 200 ms the raw numbers suggested.** The earlier "dense would go 544 -> 336 ms" projection in
+this file assumed raw int8 and is withdrawn.
+
+This is what "close to the hardware limit" looks like for this card and this format: not 15 TMAC/s (that is a register
+loop with no memory and no scales), but ~6.5 for a per-32-scaled 4-bit GEMM, of which llama.cpp's MMQ already delivers
+5.58.

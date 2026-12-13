@@ -122,6 +122,76 @@ __global__ void __launch_bounds__(NT) gemm_kernel(const int8_t* __restrict__ A, 
     }
 }
 
+// Same tiling, but every 32-value K block is scaled separately - the structure Q4_K/IQ1_S impose (one scale, and for
+// K-quants a second min term, per 32 values per output). This is the honest rate: the int32 partial is reset each block
+// and applied with one FMA, which is what a quantized format costs and what raw int8 above does not pay.
+__global__ void __launch_bounds__(NT) gemm_kernel_scaled(const int8_t* __restrict__ A, const int8_t* __restrict__ W,
+                                                         float* __restrict__ C, int M, int N, int K,
+                                                         const float* __restrict__ scale) {
+    __shared__ __align__(16) int8_t As[2][BM][BK];
+    __shared__ int32_t Ws4[2][BK / 4][BN];
+    const int tx = threadIdx.x % 16, ty = threadIdx.x / 16;
+    const int row0 = blockIdx.y * BM, col0 = blockIdx.x * BN;
+    const int ar = threadIdx.x / 2, ak = (threadIdx.x % 2) * 16;
+    const int gr = row0 + ar, gc = col0 + ar;
+    int4 pa = gr < M ? *reinterpret_cast<const int4*>(&A[(size_t) gr * K + ak]) : make_int4(0, 0, 0, 0);
+    int4 pw = gc < N ? *reinterpret_cast<const int4*>(&W[(size_t) gc * K + ak]) : make_int4(0, 0, 0, 0);
+    *reinterpret_cast<int4*>(&As[0][ar][ak]) = pa;
+    { const int* const v = reinterpret_cast<const int*>(&pw); for (int g = 0; g < 4; ++g) Ws4[0][ak / 4 + g][ar] = v[g]; }
+    float facc[8][8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+#pragma unroll
+        for (int j = 0; j < 8; ++j) facc[i][j] = 0.0f;
+    __syncthreads();
+    int buf = 0;
+    for (int k0 = 0;; k0 += BK) {
+        const bool more = k0 + BK < K;
+        if (more) {
+            pa = gr < M ? *reinterpret_cast<const int4*>(&A[(size_t) gr * K + k0 + BK + ak]) : make_int4(0, 0, 0, 0);
+            pw = gc < N ? *reinterpret_cast<const int4*>(&W[(size_t) gc * K + k0 + BK + ak]) : make_int4(0, 0, 0, 0);
+        }
+        int32_t part[8][8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+#pragma unroll
+            for (int j = 0; j < 8; ++j) part[i][j] = 0;
+#pragma unroll
+        for (int k4 = 0; k4 < BK / 4; ++k4) {
+            int a[8], w[8];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) a[i] = *reinterpret_cast<const int*>(&As[buf][ty * 8 + i][k4 * 4]);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) w[j] = Ws4[buf][k4][tx + j * 16];
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+#pragma unroll
+                for (int j = 0; j < 8; ++j) part[i][j] = __dp4a(a[i], w[j], part[i][j]);
+        }
+        const float s = scale[(k0 / BK) & 7];   // one scale a 32-value block, as a quantized format has
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+#pragma unroll
+            for (int j = 0; j < 8; ++j) facc[i][j] += (float) part[i][j] * s;
+        if (!more) break;
+        __syncthreads();
+        buf ^= 1;
+        *reinterpret_cast<int4*>(&As[buf][ar][ak]) = pa;
+        { const int* const v = reinterpret_cast<const int*>(&pw); for (int g = 0; g < 4; ++g) Ws4[buf][ak / 4 + g][ar] = v[g]; }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int r = row0 + ty * 8 + i;
+        if (r >= M) continue;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int c = col0 + tx + j * 16;
+            if (c < N) C[(size_t) r * N + c] = facc[i][j];
+        }
+    }
+}
+
 int main(int argc, char** argv) {
     int M = 2300, N = 8192, K = 2048;
     bool check = false;
@@ -184,6 +254,25 @@ int main(int argc, char** argv) {
         const double macs = (double) M * N * K;
         std::printf("gemm   : %d x %d x %d, %.2f ms, %.2f TMAC/s (%.1f %% of the peak above)\n", M, N, K, s * 1e3,
                     macs / s / 1e12, 100.0 * (macs / s) / (lanes * 4.0 * clk_khz * 1e3));
+
+        {
+            float* Cf = nullptr;
+            CK(cudaMalloc(&Cf, (size_t) M * N * sizeof(float)));
+            float hscale[8] = {0.5f, 0.25f, 0.125f, 0.0625f, 0.5f, 0.25f, 0.125f, 0.0625f};
+            float* dsc = nullptr;
+            CK(cudaMalloc(&dsc, sizeof(hscale)));
+            CK(cudaMemcpy(dsc, hscale, sizeof(hscale), cudaMemcpyHostToDevice));
+            gemm_kernel_scaled<<<grid, NT>>>(A, W, Cf, M, N, K, dsc);
+            CK(cudaDeviceSynchronize());
+            const auto t1 = std::chrono::steady_clock::now();
+            for (int r = 0; r < reps; ++r) gemm_kernel_scaled<<<grid, NT>>>(A, W, Cf, M, N, K, dsc);
+            CK(cudaDeviceSynchronize());
+            const double s2 = std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count() / reps;
+            std::printf("scaled : %d x %d x %d, %.2f ms, %.2f TMAC/s (%.1f %% of the peak above)\n", M, N, K, s2 * 1e3,
+                        macs / s2 / 1e12, 100.0 * (macs / s2) / (lanes * 4.0 * clk_khz * 1e3));
+            cudaFree(Cf);
+            cudaFree(dsc);
+        }
 
         if (check) {
             std::vector<int32_t> hc((size_t) M * N);
