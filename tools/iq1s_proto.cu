@@ -1,11 +1,15 @@
-// tools/iq1s_proto.cu - the rate probe for the IQ1_S expert GEMM: one expert block (1024 rows x 8192) against 64 q8_1
-// token vectors, using the validated iq1s dot (see tools/iq1s_validator.cu for the correctness gate).
+// tools/iq1s_proto.cu - the rate probe for the IQ1_S expert GEMM (see tools/iq1s_validator.cu for the correctness gate).
 //
-// Measured 2026-12-13 on the GTX 1080: 160.63 GMAC/s (10.74 GMAC in 66.844 ms) = ~0.16 TMAC/s, ~75x below the ~12
-// TMAC/s the MMQ gate/up stage implies and ~100x below dp4a peak. A one-thread-per-output kernel with no reuse is
-// hopeless - each thread re-reads a 1.6 KB weight row and the 9 KB q8_1 vector, and the grid lookups are random. The
-// real kernel must be tiled from the first line (q8_1 staged and shared across rows, weights via 16-byte uint4 loads,
-// 8x4 register blocking), as Gemm::hc_down had to be - it went 1.15 -> 2.45 TFLOP/s once tiled.
+// Two kernels, same work (1024 rows x 64 tokens x 8192 = 10.74 GMAC), measured 2026-12-13 on the GTX 1080:
+//
+//   naive : one thread an output, no reuse                       179.08 GMAC/s  ( 0.18 TMAC/s)
+//   tiled : R=32 rows x T=8 tokens a block, weight and q8_1       1067.04 GMAC/s ( 1.07 TMAC/s, 6.0x)
+//           blocks staged in shared memory per k-step
+//
+// The bar: the MMQ gate/up stage is 489 ms at 2300 tokens, which implies ~12 TMAC/s if 8 experts x 1024 rows run per
+// token. So even a staged tiled kernel is ~11x short, and the remaining levers (8x4 register blocking through uint4
+// loads, double buffering) are worth 2-4x, not 11x. Conclusion: replacing llama.cpp's hand-tuned IQ1_S dp4a MMQ with a
+// hand-written kernel is not a realistic route to the last ~365 ms on this card; MMQ is doing well at what it does.
 //
 // Build: nvcc -O3 -arch=sm_61 -o iq1s_proto tools/iq1s_proto.cu && ./iq1s_proto
 // standalone IQ1_S decode validator: the tree's dp4a decoder vs a float reference that builds val_i = d*sc*(nibble+delta)
@@ -324,6 +328,33 @@ __global__ void proto(const block_iq1_s* __restrict__ w, const block_q8_1* __res
     out[id] = acc;
 }
 
+
+// tiled: a block owns R rows x T tokens; the weight blocks for the R rows and the q8_1 for the T tokens are staged in
+// shared memory per k-block, so each weight byte is read once for T tokens and each q8_1 byte once for R rows
+constexpr int TR = 32, TT = 8, TTHREADS = TR * TT;   // 256 threads, 1 output a thread
+__global__ void proto_tiled(const block_iq1_s* __restrict__ w, const block_q8_1* __restrict__ x, float* __restrict__ out,
+                            int rows, int tokens) {
+    __shared__ block_iq1_s sw[TR];
+    __shared__ block_q8_1 sy[TT][8];   // one k-step needs eight q8_1 blocks a token (8 sub-blocks)
+    const int row0 = blockIdx.x * TR, tok0 = blockIdx.y * TT;
+    const int tid = threadIdx.x;
+    const int r_local = tid / TT, t_local = tid % TT;
+    const int r = row0 + r_local, t = tok0 + t_local;
+    const bool live = (r < rows && t < tokens);   // clamp rather than return: every thread must reach __syncthreads
+    float acc = 0.0f;
+    for (int k = 0; k < 32; ++k) {
+        __syncthreads();
+        if (tid < TR) sw[tid] = w[(size_t) (row0 + (tid < rows - row0 ? tid : 0)) * 32 + k];
+        if (tid < TT * 8) {   // 8 sub-blocks a token
+            const int tt = tid / 8, j = tid % 8;
+            sy[tt][j] = x[(size_t) (tok0 + (tt < tokens - tok0 ? tt : 0)) * 256 + 8 * k + j];
+        }
+        __syncthreads();
+        acc += iq1s_block_dot(&sw[r_local], sy[t_local]);
+    }
+    if (live) out[(size_t) r * tokens + t] = acc;
+}
+
 int main() {
     const int rows = 1024, tokens = 64;          // one expert's gate/up (1024 rows) x 64 tokens
     const size_t wb = (size_t) rows * 32, xb = (size_t) tokens * 256;
@@ -342,8 +373,20 @@ int main() {
     cudaEventRecord(b); cudaEventSynchronize(b);
     float ms = 0.0f; cudaEventElapsedTime(&ms, a, b);
     const double macs = (double) rows * tokens * 8192.0 * iters;
-    printf("iq1s prototype: %d rows x %d tokens x 8192 = %.2f GMAC in %.3f ms -> %.2f GMAC/s\n", rows, tokens,
+    printf("iq1s naive  : %d rows x %d tokens x 8192 = %.2f GMAC in %.3f ms -> %.2f GMAC/s\n", rows, tokens,
            macs / 1e9, ms, macs / (ms * 1e6));
+    {
+        const dim3 g((rows + TR - 1) / TR, (tokens + TT - 1) / TT);
+        for (int i = 0; i < 3; ++i) proto_tiled<<<g, TTHREADS>>>(w, x, o, rows, tokens);
+        cudaDeviceSynchronize();
+        { cudaError_t e = cudaGetLastError(); if (e != cudaSuccess) printf("tiled launch error: %s\n", cudaGetErrorString(e)); }
+        cudaEventRecord(a);
+        for (int i = 0; i < iters; ++i) proto_tiled<<<g, TTHREADS>>>(w, x, o, rows, tokens);
+        cudaEventRecord(b); cudaEventSynchronize(b);
+        float ms2 = 0.0f; cudaEventElapsedTime(&ms2, a, b);
+        printf("iq1s tiled  : same work in %.3f ms -> %.2f GMAC/s (%.1fx the naive)\n", ms2, macs / (ms2 * 1e6),
+               ms / ms2);
+    }
     printf("(GTX 1080 dp4a peak ~17 TMAC/s; the MMQ gate/up stage implies ~12 TMAC/s if 8 experts x 1024 rows a token)\n");
     return 0;
 }
