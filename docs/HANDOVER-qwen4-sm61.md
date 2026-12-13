@@ -1,0 +1,88 @@
+# Qwen4-35B-A3B on a GTX 1080 (sm_61): what was achieved, what was rejected, what is left
+
+Branch `qwen4-gguf`, fork `okada-shogo/Strata`, based on upstream `Niko1221/Strata` `68d642db5`.
+Every number below was measured on the GTX 1080 testbench with `STRATA_PREFILL_TIMING=1`, and every accepted change was
+gated on the model's output ids being identical to the baseline (`653 357 22 22 15 16401 24460 24332 …`).
+
+## Result
+
+| | result | target |
+|---|---|---|
+| prefill, 2300 tokens | **853-863 tok/s** (852.8 / 863.1 / 849.2 / 858.0) | ~1000 (**86 %**) |
+| decode, 32-64 tokens | 68-78 tok/s | 50 (**137-156 %**) |
+| model, quant | Qwen4-35B-A3B UD-IQ1_S, GGUF → native IQ pack | — |
+| card | GTX 1080, 8 GiB, sm_61, **no tensor cores, no profiler** (ncu refuses sm_61) | — |
+
+Trajectory: **514.7-535** (start) → **658** (expert MMQ) → **818.6** (dense MMQ) → **839** (fp16 prompt attention)
+→ **846** (HC inject kernel) → **857** (HC down kernel) → **858** (MMQ tier sort).
+
+## The configuration (all in `scripts/qwen4-sm61/run.sh`)
+
+| switch | what it does | gain |
+|---|---|---|
+| `STRATA_DENSE_MMQ=1 STRATA_MMQ_KQ=1` | llama.cpp's dp4a MMQ on the **dense** projections (Q4_K) | 658 → 818 |
+| `STRATA_PATTN_SM60=1` | fp16 prompt attention on the sm_6x score/value kernels | 818 → 839 |
+| `STRATA_HC_INJECT_KERNEL=1` | `Gemm::hc_inject`, bf16 GEMV for the HC inject | 90 → 44 ms |
+| `STRATA_HC_DOWN_KERNEL=1` | `Gemm::hc_down`, tiled NT GEMM for the HC down | 184 → 157 ms |
+| `STRATA_MMQ_TIER_SORT=1` | MMQ expert groups in readiness-tier/row-count order | gate/up 531 → 489, down 260 → 237 |
+| `STRATA_PF_FEWROWS=1`, `kFewRows 32` | grouped quantised expert kernels on sm_61 | (decode lever, earlier work) |
+
+Build: `cmake -S engine -B build-mmq -DSTRATA_ENABLE_CUDA=ON -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_BUILD_TESTS=OFF
+-DSTRATA_EXPERIMENTAL_SM60=ON -DCMAKE_CUDA_ARCHITECTURES=61 -DSTRATA_GEOMETRY=q4_lite
+-DCMAKE_CXX_COMPILER=/usr/bin/g++-13 -DCMAKE_CUDA_HOST_COMPILER=/usr/bin/g++-13` (GCC 15 + nvcc 12.4 fails at link).
+
+## The two findings that made the MMQ work possible
+
+1. **MMQ and Pascal never coexisted in this project by accident of history**: llama.cpp's `ggml-cuda` (the MMQ prompt
+   kernels) left the tree in 0.2.16; the last tag that has it, v0.2.15, predates sm_60/61 support. No release ever had
+   both.
+2. **No version merge was needed.** v0.2.15's vendored ggml is pinned to the *same* llama.cpp commit as the current
+   tree's (`3cf03257f219`), so its `ggml-cuda/` is the missing half of the ggml already vendored and v0.2.15's MMQ
+   launcher compiles against the current `moe_mmq.hpp` unchanged. Check `<tag>:path/VERSION.txt` before calling two
+   trees different versions — that one command is what turned "weeks of merge" into a copy plus a 2.4 KB shim.
+
+## Rejected, with the numbers (do not retry these)
+
+| attempt | result |
+|---|---|
+| `STRATA_MMQ_DIRECT=1` (pointer-table, no gather) | 813.8 vs 817.6 tok/s — slower |
+| `STRATA_PREFILL_CPU_SHARE=0` | 791.9 vs 817 — the CPU share pays |
+| `STRATA_HC_SPLIT=0/1`, `STRATA_QSA_SPLIT_ATTN`, `STRATA_QSA_ATTN_BATCH64` | all ≤ baseline |
+| `STRATA_PREFILL_GROUP_GATHER=1` | gate/up 535 vs 518, prefill 849.4 vs 860.1 |
+| folding the HC inject rows onto the down projection (N=260/288) | down 184 → 261/270 ms, net −10 ms |
+| 4 token rows a block in `hc_inject` | inject 44 → 64 ms |
+| the tiled NT kernel on the **up** projection | 117 → 160 ms (cuBLAS is at 38 % of peak there) |
+| raising experts per MMQ launch to 32 | impossible: the group bounds row is a fixed 80-byte format (`4*(kGroupMax+1) <= 80`) |
+| `STRATA_PF_HCDOWN=1` (the fused HC path) | gfx11-only HIP WMMA kernel — not a shape gate, it is AMD hardware |
+
+## Two methodological lessons that decided outcomes
+
+- **A GPU-side comparison can lie.** A parity check reported `max |diff| 0` for an fp16 attention kernel that was
+  visibly wrong, because the device result was read through a raced non-blocking stream into a buffer nothing had
+  written. The decisive comparison is now computed **on the host**, with sample values printed beside it.
+- **Diff a duplicate against its original mechanically** (normalise names, compare token streams), not by eye. That is
+  what found the actual attention bug: a `G==8` branch transcribed from the `G==12` code, writing two heads a lane
+  where the original writes one.
+
+## What is left, and why it is a different kind of work
+
+| block | ms | why it is hard |
+|---|---|---|
+| expert gate/up + down | 489 + 237 | llama.cpp's IQ1_S/IQ2_XXS dp4a MMQ. Beating it needs a quantised group GEMM: IQ1_S dequant tables, per-expert bounds, q8_1 activation quantisation, the gather layout. Days, and the only block big enough to close the gap alone. |
+| expert gather | 129 | the price of 16-expert grouping; the no-gather mode measured slower |
+| gdn | 310 | already MMQ on Q4_K |
+| hc write / mix | 109 / 60 | elementwise, ~220 GB/s of a ~300 GB/s card — near the memory limit |
+| hc up | 117 | cuBLAS at 38 % of fp32 peak; a handmade kernel measured 160 |
+| router | 113 | small GEMM |
+
+The gap is ~365 ms (2300 ms wall for 1000 tok/s vs 2665 ms now). The only measured path to it is the IQ1_S group GEMM;
+everything else on the board is within ~20 % of its hardware limit.
+
+## Reproduction
+
+```sh
+# on the testbench (~/strata-src = this branch, build-mmq)
+B=~/strata-src/build-mmq/strata PACK=~/pack-iq1s TRUNK=~/qwen4-iq1s-trunk40.gguf \
+  PLE=~/bench/models/qwen4-iq1s/Qwen4-35B-A3B-UD-IQ1_S-00002-of-00002.gguf \
+  scripts/qwen4-sm61/run.sh --max-new 64
+```
