@@ -120,10 +120,12 @@ sub-block iqs (32 values, 8 per 256-value block):
 That is the whole decode: no scales array, one 3-bit scale and a sign bit per 32 values, the 8-bit grid index in
 `qs` with 3 more bits (and the sign) in `qh`.
 
-**But it is NOT validated yet.** A standalone validator was written (`nvcc -arch=sm_61`, the table extracted verbatim
+**But it is NOT validated yet**, and the validator has localised why to the harness rather than the format: A standalone validator was written (`nvcc -arch=sm_61`, the table extracted verbatim
 from `ggml-common.h`, 2000 random blocks x 8 sub-blocks): the tree's dp4a decoder and a hand-written integer reference
 that unpacks the same indices disagree - the integer parts differ by up to ~1e3 on sums of magnitude ~2e3, so it is a
 mapping error, not rounding. Do not build the group GEMM on the paragraph above until this compares **exactly**: the
-validator is the gate, and its next step is to print the first disagreeing (block, sub-block, bytes) and walk the
-index/byte arithmetic against `vec_dot_iq1_s_q8_1` line by line. A validator only has to compare `dot` against a float reference that
+validator is the gate. Its debug print shows the disagreement is in the **q8_1 side**: my reference's `sumy` is
+exactly 128 (= 32 x 4) for every sub-block while the tree's varies, so the harness's `block_q8_1` layout does not match
+what `get_int_b4(bq8_1[iqs].qs, ...)` reads. Fix the harness struct against `ggml-common.h`'s `block_q8_1` first - the
+IQ1_S side may well be correct. A validator only has to compare `dot` against a float reference that
 builds `val_i` and multiplies - the same arithmetic, so a nibble-order or byte-order error shows up immediately.
