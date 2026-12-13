@@ -36,10 +36,14 @@ export STRATA_PREFILL_COPY_EVENT_EVERY=4
 export STRATA_PF_SG_DOT=1
 export STRATA_PLE_COMPACT=1
 
+# --kv int8 (KV=int8, the default here): prompt attention 241 -> 184 ms and prefill 877.51/874.14 ->
+# 894.82/898.25 tok/s with the SAME output ids (653 357 22 22 15 16401); decode 65.48 -> 66.37/66.59. It is a
+# narrower KV cache, so a quality-sensitive run should check KL rather than only the ids; --kv fp16 is the
+# numerically exact path. --kv q4_0 measured WORSE (842.55 tok/s, attention 320 ms).
 # A native (IQ) pack is refused unless --native, --spec >= 2, --expert-profile and --prefill are given.
 exec "$B" --pack "$PACK" \
   --native "$TRUNK" --native-dense-gguf "$TRUNK" --ple-gguf "$PLE" \
   --expert-profile "$PROFILE" --spec "${SPEC:-2}" --expert-cache auto \
-  --prefill "${CHUNK:-8192}" --max-context "${CTX:-8192}" --kv fp16 \
+  --prefill "${CHUNK:-8192}" --max-context "${CTX:-8192}" --kv "${KV:-int8}" \
   --vram-reserve-mib 512 \
   --tokens-file "$TOKENS" --max-new "${N:-64}" "$@"
