@@ -1058,6 +1058,82 @@ bool Gemm::hc_inject(const uint16_t* X, int64_t ldx, const uint16_t* W, float* Y
     return true;
 }
 
+// The hyper-connection down projection: Y[T x N] = X[T x K] . W[N x K]^T, both BF16, fp32 out. cuBLAS runs the
+// widened SGEMM at 2.09 TFLOP/s (23% of this card's fp32 peak) because N = 256 is narrow; here a block owns a 64 x 64
+// output tile and the 8192-deep reduction is tiled 32 at a time through shared memory, 4 x 4 outputs a thread.
+constexpr int HC_BM = 64, HC_BN = 64, HC_BK = 32;
+__global__ void __launch_bounds__(256) hc_down_kernel(const uint16_t* __restrict__ x, int64_t ldx,
+                                                      const uint16_t* __restrict__ w, float* __restrict__ y,
+                                                      int64_t T, int64_t N, int64_t K, int64_t ldy) {
+    __shared__ float As[HC_BM][HC_BK + 1];
+    __shared__ float Bs[HC_BN][HC_BK + 1];
+    const int tx = threadIdx.x % 16, ty = threadIdx.x / 16;
+    const int64_t row0 = (int64_t) blockIdx.y * HC_BM, col0 = (int64_t) blockIdx.x * HC_BN;
+    float acc[4][4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) acc[i][j] = 0.0f;
+    {
+        const int idx = threadIdx.x * 8;      // 256 threads x 8 = the 64 x 32 tile
+        const int rr = idx / HC_BK, kk = idx % HC_BK;
+        const int64_t gr = row0 + rr, gc = col0 + rr;
+        const bool a_ok = gr < T, b_ok = gc < N;
+        const uint16_t* asrc = a_ok ? x + gr * ldx : nullptr;
+        const uint16_t* bsrc = b_ok ? w + gc * K : nullptr;
+        for (int64_t k0 = 0; k0 + HC_BK <= K; k0 += HC_BK) {
+            if (a_ok) {
+                const uint16_t* p = asrc + k0 + kk;
+                for (int i = 0; i < 8; ++i) As[rr][kk + i] = __uint_as_float((uint32_t) p[i] << 16);
+            } else {
+                for (int i = 0; i < 8; ++i) As[rr][kk + i] = 0.0f;
+            }
+            if (b_ok) {
+                const uint16_t* p = bsrc + k0 + kk;
+                for (int i = 0; i < 8; ++i) Bs[rr][kk + i] = __uint_as_float((uint32_t) p[i] << 16);
+            } else {
+                for (int i = 0; i < 8; ++i) Bs[rr][kk + i] = 0.0f;
+            }
+            __syncthreads();
+#pragma unroll
+            for (int kx = 0; kx < HC_BK; ++kx) {
+                float a[4], b[4];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) a[i] = As[ty * 4 + i][kx];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) b[j] = Bs[tx * 4 + j][kx];
+#pragma unroll
+                for (int i = 0; i < 4; ++i)
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) acc[i][j] = fmaf(a[i], b[j], acc[i][j]);
+            }
+            __syncthreads();
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int64_t gr = row0 + ty * 4 + i;
+        if (gr >= T) continue;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int64_t gc = col0 + tx * 4 + j;
+            if (gc < N) y[gr * ldy + gc] = acc[i][j];
+        }
+    }
+}
+
+bool Gemm::hc_down(const uint16_t* X, int64_t ldx, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K,
+                   int64_t ldy) {
+    if (T <= 0 || N <= 0 || K <= 0 || X == nullptr || W == nullptr || Y == nullptr) return false;
+    if (K % HC_BK != 0) return false;                     // the tile needs whole 32-deep steps
+    if (ldx < K) ldx = K;
+    if (ldy <= 0) ldy = N;
+    const dim3 grid((unsigned) ((N + HC_BN - 1) / HC_BN), (unsigned) ((T + HC_BM - 1) / HC_BM));
+    hc_down_kernel<<<grid, 256, 0, (cudaStream_t) stream_>>>(X, ldx, W, Y, T, N, K, ldy);
+    if (cudaGetLastError() != cudaSuccess) { (void) cudaGetLastError(); return false; }
+    return true;
+}
+
 bool Gemm::bf16_hcd_exact(const uint16_t* X, int64_t ldx, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K) {
 #if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
     static std::atomic<bool> told{false};
