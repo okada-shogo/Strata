@@ -730,3 +730,20 @@ this model is a loss**.
 
 Q4 could not be measured: there is no Q4 GGUF of Qwen4-35B-A3B on the box and the disk is at 1.8 GB free of 98 GB
 (a Q4_K_M is ~20 GB). The 13 GB of IQ2_S source shards are the natural space to reclaim, but that is the owner's call.
+
+## The quant curve on 8 GiB: IQ1_S wins, and it is not close - every bigger quant is slower
+
+Same harness, same batch, every banked switch on (`--kv int8`, `kRows 2304`, `HC_REQ8+I8`, `--spec 2`):
+
+| quant | prefill | gemm gate/up | gemm down | dequant | streamed | largest blob |
+|---|---|---|---|---|---|---|
+| **UD-IQ1_S** | **942.22 / 937.71** | 489 / 495 | 237 / 240 | 130 | 3288 / 3295 | 0.84 MB |
+| GSQ-RCO-IQ2_S | 917.77 / 923.55 | 418 / 418 | 222 / 217 | 109 | 4766 / 4762 | 1.35 MB |
+| GSQ-RCO-IQ3_XXS | 883.08 / 880.85 | 383 / 385 | 199 / 200 | 95 | 5264 / 5264 | 1.35 MB |
+
+The GEMM keeps getting faster with the bigger quant (gate/up 489 -> 418 -> 383, down 237 -> 222 -> 199) and the upload
+wait keeps falling (130 -> 109 -> 95), but experts streamed rises 3288 -> 4766 -> 5264 and **every step of the quant curve
+costs prefill**: 942 -> 920 -> 882. On 8 GiB the expert cache is the binding constraint, so a bigger quant trades a faster
+GEMM for more PCIe, and the trade is always negative here.
+
+The 1024-token ids are unchanged across all three (`653 357 22 22 15 16401`), so this is a pure speed/space comparison.
