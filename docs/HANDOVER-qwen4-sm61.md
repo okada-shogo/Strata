@@ -747,3 +747,16 @@ costs prefill**: 942 -> 920 -> 882. On 8 GiB the expert cache is the binding con
 GEMM for more PCIe, and the trade is always negative here.
 
 The 1024-token ids are unchanged across all three (`653 357 22 22 15 16401`), so this is a pure speed/space comparison.
+
+### Decode by quant: only IQ1_S meets BOTH requirements
+
+The quant curve above covers prefill; decode is the same shape and one step worse:
+
+| quant | prefill | decode | meets 50 tok/s? |
+|---|---|---|---|
+| **UD-IQ1_S** | 942.22 / 937.71 | **64.26 / 64.16** | **yes** |
+| GSQ-RCO-IQ2_S | 917.77 / 923.55 | 46.40 | no |
+| GSQ-RCO-IQ3_XXS | 883.08 / 880.85 | 40.31 / 40.25 | no |
+
+So IQ1_S is not just the fastest of the three - it is the only quant measured here that satisfies the objective's 50 tok/s
+decode floor. Bigger quants lose on both axes on 8 GiB, for the same reason: fewer experts fit, more stream.
