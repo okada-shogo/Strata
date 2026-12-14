@@ -863,3 +863,29 @@ Two things fall out, and the second is why the first is not a tuning result:
    profile takes 51 of it (+23 tok/s); at 4,601 tokens `wait copy` is 7 ms - more tokens per expert group means more
    compute to hide the same copies - so there is nothing left to recover and the arms tie (997.6-1000.6). The lever is
    real but length-dependent, and its size is the exposed latency, nothing more.
+
+### rustingstrata runs CUDA, not Vulkan - and the 2070 SUPER is on a 1.2 GB/s link carrying half the layers
+
+Two claims of mine about the 3070 box were wrong, both from reading the wrong evidence.
+
+1. **`check` is a Vulkan-only subcommand.** Its "147 pairs checked, largest 49152 bytes (gemmi) of 49152 allowed" says
+   nothing about the serving path. `serve --backend` defaults to **"cuda if it loads, else vulkan"**, and the live log
+   says which loaded:
+
+```
+cuda device 0: NVIDIA GeForce RTX 3070, sm_86
+cuda device 1: NVIDIA GeForce RTX 2070 SUPER, sm_75 (Turing, m16n8k8)
+device 0 (cuda): layers 0..19   host-to-VRAM copy 6906 MB/s
+device 1 (cuda): layers 19..40  host-to-VRAM copy 1211 MB/s
+```
+
+So it runs CUDA, and on the Turing card it names `m16n8k8` - the tensor-core MMA shape. "Vulkan leaves the 3070's tensor
+cores idle and caps shared memory at 48 KB" described the `check` tool, not the engine.
+
+2. **The real reason the two cards do not pull away from one GTX 1080 is the split.** The 2070 SUPER measures **1211
+   MB/s** host-to-VRAM (PCIe 2.0 x4) against the 3070's **6906 MB/s**, and the default `--device 0,1` split is "in
+   proportion to their free VRAM" - which hands the slow-link card 21 of the 40 layers. Every expert that streams for
+   those layers moves at a fifth of the rate.
+
+The flag for it is in their own help: `--split`, "share of the layers per device ... such as 30,70 to give a card on a
+slow PCIe link fewer layers". That is the first thing to try on that box, ahead of any fork.
