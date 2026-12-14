@@ -827,3 +827,23 @@ that removes transfers instead of racing them, and it compounds with everything 
 
 The same idea exists in rustingstrata: `--serve --expert-profile-save` writes what its adaptive tier learns as a profile
 that `--expert-profile` reads back (generate.cpp:964-967), so on the 3070 box it is a setting, not a port.
+
+### Prefill is length-indexed, and the profile only helps where the transfers are exposed
+
+| prompt | quant | profile | prefill | wait copy | streamed | resident |
+|---|---|---|---|---|---|---|
+| 2,300 | UD-IQ1_S | default | **942.22 / 937.71** | 51 | 3288 | 4982 |
+| 2,300 | IQ3_XXS | default | 882.39 / 879.43 | 405 | 5264 | 2527 |
+| 2,300 | IQ3_XXS | **learned** | **905.53 / 903.44** | 354 | 4329 | 2957 |
+| 4,601 | IQ3_XXS | default | **1000.64 / 996.31** | 7 | 8341 | 1693 |
+| 4,601 | IQ3_XXS | learned | 997.62 / 999.37 | 9 | 8328 | 1912 |
+
+Two things fall out, and the second is why the first is not a tuning result:
+
+1. **~1000 tok/s prefill is reached at 4,601 tokens** (1000.64 / 996.31, ids clean), against 942 at 2,300 on the best quant.
+   The rate rises with prompt length because the fixed per-layer costs amortise - so a 2,300-token figure and a 4,601-token
+   figure are not the same benchmark and must never be quoted interchangeably.
+2. **The learned profile helps exactly where the transfers are exposed.** At 2,300 tokens `wait copy` is 405 ms and the
+   profile takes 51 of it (+23 tok/s); at 4,601 tokens `wait copy` is 7 ms - more tokens per expert group means more
+   compute to hide the same copies - so there is nothing left to recover and the arms tie (997.6-1000.6). The lever is
+   real but length-dependent, and its size is the exposed latency, nothing more.
