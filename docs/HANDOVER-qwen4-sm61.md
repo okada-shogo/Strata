@@ -666,3 +666,29 @@ plus two `N*K/32` float arrays (27 MB for the 8192x2048 qkv) and the GEMM's 6.83
 So the technique is **correct and slower**, and the remaining variant is the one the earlier note named: hold the decoded
 codes resident (a load-time repack, ~+660 MB of VRAM on an 8 GiB card already holding ~5 GiB of expert cache), which
 trades the decode cost for expert streaming. Unmeasured, and the only reason it is not simply closed.
+
+### Two last items, measured: attention is 178 ms either way, hc write is 94 ms either way
+
+**Attention.** `qsa_pattn_batch` (qsa_pattn.cu:417) dispatches to `qsa_pattn_batch_f16` when `pools.k_q`/`v_q` are null and
+otherwise to `qsa_pattn_batch_any_arch` - and THAT one carries `constexpr int NCM = 33` with a comment saying it covers
+`cap <= 2112`. At a 8192 capacity it needs 128 chunks, so it refused every launch and the prompt ran the decode-loop
+fallback. Raising `NCM` to 128 makes the sm_6x kernels reachable for the first time:
+
+| | qsa attn |
+|---|---|
+| decode-loop fallback | 181-183 ms |
+| sm_6x score/value kernels, `NCM = 128` | **178-179 ms** |
+
+3 ms, which is what the engine's own comment predicts ("bit for bit qsa_decode_attn_batch"). Kept because it engages the
+intended kernel and is a correctness fix to a guard that was silently wrong above 2112 tokens; it is not a speed win.
+
+**hc write.** Keeping each stream's row in registers and deleting the 32 KB `xs[]` staging (which pinned the kernel to one
+block an SM) removed a barrier and a shared-memory round-trip:
+
+| | hc write | prefill |
+|---|---|---|
+| staged in shared memory | 94 ms | 940.30 / 940.52 / 937.81 |
+| row in registers | **94 ms** | (same batch) |
+
+No change: the kernel is bandwidth-bound at ~65 % of 300 GB/s on 528 MB a layer, and the 32 extra registers a thread cost
+back whatever the occupancy gain was worth. Reverted.

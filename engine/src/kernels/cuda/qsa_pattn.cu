@@ -113,7 +113,9 @@ __device__ __forceinline__ void stage_rows(const int8_t* __restrict__ codes, con
 }
 
 constexpr int PS_BLK = G * CHUNK + 2 * CHUNK + 2 * G;   // floats per (query, KV head, chunk): e, rows (int64), m, l
-constexpr int NCM = 33;   // chunks the value kernel keeps (cap <= 2112)
+// chunks the value kernel keeps. At CHUNK 64 a 8192-token capacity needs 128, so 33 refused EVERY launch past
+// 2112 tokens and the prompt fell back to the decode loop (~181 ms); the guard returns false silently.
+constexpr int NCM = 128;
 
 // ---------------------------------------------------------------------------------------------------------------------
 // ps_score_x_kernel: the score phase two cells at a time with a select-free reduce-scatter.  reduce12's selects exist
