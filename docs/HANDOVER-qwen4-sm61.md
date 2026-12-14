@@ -889,3 +889,20 @@ cores idle and caps shared memory at 48 KB" described the `check` tool, not the 
 
 The flag for it is in their own help: `--split`, "share of the layers per device ... such as 30,70 to give a card on a
 slow PCIe link fewer layers". That is the first thing to try on that box, ahead of any fork.
+
+### Serving the 1080: the C++ engine has no HTTP server; the terminal's does
+
+`strata --serve` is a stdin-driven worker (`READY ... stop hold holdb`) with no socket. The OpenAI/Anthropic API is
+`terminal/serve/server.py` (Python, stdlib HTTP + jinja2/yaml/regex/psutil/requests/numpy/PIL), which spawns the engine
+from a JSON config. Setup that works on the testbench (`~/serve-1080.sh`, also in `scripts/qwen4-sm61/`):
+
+* venv at `~/venv-serve` with those 7 packages (the testbench had no pip; site-packages were copied from a Python 3.14
+  venv built on the main box)
+* config `~/strata-iq3.json`: `{"exe": ".../build-mmq/strata", "args": [--pack, --native, --native-dense-gguf, --ple-gguf,
+  --expert-profile, --spec 2, --expert-cache auto, --kv int8, --prefill 8192, --max-context 8192, --vram-reserve-mib 512]}`
+* `--tokenizer ~/pack-iq3/tokenizer` (the server refuses without it: "the model's tokenizer is missing")
+* launch: `python server.py --engine strata --config ... --tokenizer ... --host 0.0.0.0 --port 8083 --api-key sk-gsq-1080`
+
+Endpoint `http://192.168.11.124:8083/v1`, key `sk-gsq-1080`, model id `qwen3.8-flash-next` (the terminal's name for the
+loaded pack), ctx 8192. A chat completion returning "OK" was verified. Restart with `~/serve-1080.sh` (kills the port
+owner then waits for `ready:`).
