@@ -741,9 +741,27 @@ Same harness, same batch, every banked switch on (`--kv int8`, `kRows 2304`, `HC
 | GSQ-RCO-IQ2_S | 917.77 / 923.55 | 418 / 418 | 222 / 217 | 109 | 4766 / 4762 | 1.35 MB |
 | GSQ-RCO-IQ3_XXS | 883.08 / 880.85 | 383 / 385 | 199 / 200 | 95 | 5264 / 5264 | 1.35 MB |
 
-The GEMM keeps getting faster with the bigger quant (gate/up 489 -> 418 -> 383, down 237 -> 222 -> 199) and the upload
-wait keeps falling (130 -> 109 -> 95), but experts streamed rises 3288 -> 4766 -> 5264 and **every step of the quant curve
-costs prefill**: 942 -> 920 -> 882. On 8 GiB the expert cache is the binding constraint, so a bigger quant trades a faster
+The GEMM keeps getting faster with the bigger quant (gate/up 489 -> 418 -> 383, down 237 -> 222 -> 199) and `dequant`
+keeps falling (130 -> 109 -> 95), but **`wait copy` is where the loss is** - and the stage-by-stage diff of IQ1_S against
+IQ3_XXS says so exactly:
+
+| phase | IQ1_S | IQ3_XXS | delta |
+|---|---|---|---|
+| gemm gate/up | 489 | 383 | -106 |
+| gemm down | 237 | 199 | -38 |
+| dequant | 130 | 95 | -35 |
+| **wait copy** | **51** | **405** | **+354** |
+| everything else | flat | flat | ~0 |
+| total | 2301 | 2464 | +163 |
+
+So the mechanism is not "a bigger quant streams more, therefore it is slower" as a standalone claim: the copies grew
+(3,288 x 0.84 MB = 2.8 GB against 5,264 x 1.35 MB = 7.1 GB, ~+650 ms of DMA at 6.6 GB/s) **and the faster GEMM made the
+copy the critical path**, so the wait that used to be hidden under compute now shows. `dequant` was the wrong stage to
+cite for this all along; it improves with the bigger quant.
+
+Note also what this is and is not: streaming happens during **prefill** only. In **decode** the resident set serves the
+token with no streaming at all, so "PCIe-bound" describes the prefill quant comparison and must not be used as a blanket
+statement about either engine. On 8 GiB the expert cache is the binding constraint, so a bigger quant trades a faster
 GEMM for more PCIe, and the trade is always negative here.
 
 The 1024-token ids are unchanged across all three (`653 357 22 22 15 16401`), so this is a pure speed/space comparison.
