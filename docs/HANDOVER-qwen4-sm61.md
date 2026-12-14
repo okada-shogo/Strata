@@ -713,3 +713,20 @@ sub-block (32 byte loads a sub-block, unchanged), not the thread granularity, an
 rejects it (`invalid argument`), and Pascal's 96 KB dynamic shared-memory ceiling is the reason.
 
 So the recurrence's 95 ms - 1.7 TMAC/s, 38 % of fp32 - is what this card runs, from the one kernel available to it.
+
+### IQ2_S re-measured on the final build: 920 vs 940 tok/s - streaming still dominates
+
+Same batch, identical flags, `--kv int8`, `kRows 2304`, `STRATA_HC_REQ8+I8`:
+
+| quant | prefill | gemm gate/up | gemm down | dequant | experts streamed | largest blob |
+|---|---|---|---|---|---|---|
+| UD-IQ1_S | **942.22 / 937.71** | 489 / 495 | 237 / 240 | 130 | 3288 / 3295 | 0.84 MB |
+| GSQ-RCO-IQ2_S | 917.77 / 923.55 | **418 / 418** | **222 / 217** | **109** | **4766 / 4762** | 1.35 MB |
+
+The expert GEMMs are 14-15 % faster and the upload wait is lower, but the bigger blob means 45 % more experts have to
+stream (4766 against 3288) and that costs more than the GEMM saves. This reproduces the earlier IQ2_S attempt on a much
+faster build, so the conclusion is about the card's VRAM, not about the engine's state: **on 8 GiB, a bigger quant for
+this model is a loss**.
+
+Q4 could not be measured: there is no Q4 GGUF of Qwen4-35B-A3B on the box and the disk is at 1.8 GB free of 98 GB
+(a Q4_K_M is ~20 GB). The 13 GB of IQ2_S source shards are the natural space to reclaim, but that is the owner's call.
