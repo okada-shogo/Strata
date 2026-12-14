@@ -822,7 +822,23 @@ So a ranking learned on one prompt predicts half the work on another. Written in
 | default profile | 882.39 / 879.43 | 2527 | 5264 | 405 | 95 |
 | **learned profile** | **905.53 / 903.44** | **2957** | **4329** | **354** | **89** |
 
-+430 experts resident, -935 streamed, -51 ms of `wait copy`, **+23 tok/s**, ids unchanged. This is the first lever found
++430 experts resident, -935 streamed, -51 ms of `wait copy`, **+23 tok/s prefill**.
+
+**Decode benefits far more than prefill**, because a decode step is entirely miss-driven:
+
+| prompt | arm | decode | resident |
+|---|---|---|---|
+| 2,300 | default | 40.31 / 40.33 | 2527 |
+| 2,300 | **learned** | **63.29 / 63.33** | 2957 |
+| 4,601 | default | 40.99 | 1693 |
+| 4,601 | learned | 56.91 | 1912 |
+
++57 % at 2,300 tokens and +39 % at 4,601 - from a file, with no code change.
+
+**And the profile is NOT output-neutral**, which an earlier note here claimed. It changes which experts are resident, the
+CPU share then takes a different subset (it computes what is not resident), and the CPU and GPU kernels round
+differently, so the output moves: the first token becomes 653 instead of 2. The 2,300-token comparison happened to agree
+and that was luck, not a property. Any use of a learned profile needs a KL gate, not an ids gate. This is the first lever found
 that removes transfers instead of racing them, and it compounds with everything else: the profile is a file, not a kernel.
 
 The same idea exists in rustingstrata: `--serve --expert-profile-save` writes what its adaptive tier learns as a profile
