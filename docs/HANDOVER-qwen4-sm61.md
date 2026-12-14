@@ -906,3 +906,32 @@ from a JSON config. Setup that works on the testbench (`~/serve-1080.sh`, also i
 Endpoint `http://192.168.11.124:8083/v1`, key `sk-gsq-1080`, model id `qwen3.8-flash-next` (the terminal's name for the
 loaded pack), ctx 8192. A chat completion returning "OK" was verified. Restart with `~/serve-1080.sh` (kills the port
 owner then waits for `ready:`).
+
+### The 1080 endpoint now serves 128k context and images
+
+Verified on the live server (`http://192.168.11.124:8083/v1`, key `sk-gsq-1080`):
+
+```
+model: qwen3.8-flash-next   ctx: 131072   input: ['text', 'image']
+REPLY: 'Red.'   (64x64 red PNG, 43 prompt tokens)
+```
+
+Context was only a flag: `--max-context 131072` in `~/strata-iq3.json`. At `--kv int8` the KV for 128k is ~134 MB, which
+fits inside the existing `--vram-reserve-mib 512`.
+
+Images were three things that were not on the box, none of them the engine's fault:
+
+1. `strata-vision` (Strata's picture reader, 2 MB) ships inside the engine tarball, not in the source tree:
+   `curl -sL <release>/strata-engine-0.1.73-linux-x86_64-cuda-cuda12.tar.gz | tar xzO strata-vision > .../strata-vision`.
+2. `Qwen4-35B-A3B-Vision.strata` (893 MB) from `huggingface.co/strata-engine/Qwen4-35B-A3B-Strata`.
+3. Convert it to the gguf the reader takes: `qwen4_vision_strata_to_gguf.py --strata ... --out mmproj-Qwen4-35B-A3B-Vision.gguf`
+   (334 tensors, 903 MB; needs `zstandard`).
+
+then the config gains
+
+```json
+"vision": {"exe": ".../strata-vision", "mmproj": ".../mmproj-Qwen4-35B-A3B-Vision.gguf",
+           "model": ".../iq3-trunk40.gguf", "gpu": true}
+```
+
+and `--vision` goes in `args`. Without any of the three the server starts anyway and simply reports `input: ["text"]`.
