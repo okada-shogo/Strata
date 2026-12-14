@@ -797,3 +797,33 @@ expert pool computes the misses and the GPU only the hits - which is where "expe
 
 The mistake this corrects, made repeatedly in this session: reasoning from a log label (`by DMA`, `dequant`,
 `streamed`) instead of reading the increment that produces it.
+
+## The expert profile is a real lever: a learned ranking keeps hot experts resident (+23 tok/s)
+
+`--expert-profile` seeds which (layer, expert) pairs get VRAM slots, and the profile we had been passing
+(`expert-profile.bin`) is the DEFAULT ordering - its `STRP` table runs expert-major, `(0,0), (1,0), (2,0)...`, i.e. no
+frequency information at all. The engine reads it as `ranked[0]` first.
+
+The routing is strongly skewed and the skew is a property of the MODEL, not of the prompt. Dumped with
+`STRATA_DBG_FEAT` on prompt A and measured on a different prompt B:
+
+| K (experts/layer) | covers this prompt | covers another prompt | if random | ratio |
+|---|---|---|---|---|
+| 8 | 25.7 % | 22.9 % | 3.1 % | 7.3x |
+| 16 | 38.5 % | 34.5 % | 6.2 % | 5.5x |
+| 32 | 54.7 % | **50.0 %** | 12.5 % | **4.0x** |
+| 64 | 74.5 % | 69.9 % | 25.0 % | 2.8x |
+
+So a ranking learned on one prompt predicts half the work on another. Written into an `STRP` v1 profile (40 x 256, all
+10,240 pairs sorted by count), it changes what stays on the card:
+
+| arm (IQ3_XXS, 2,300 tokens) | prefill | resident | streamed | wait copy | dequant |
+|---|---|---|---|---|---|
+| default profile | 882.39 / 879.43 | 2527 | 5264 | 405 | 95 |
+| **learned profile** | **905.53 / 903.44** | **2957** | **4329** | **354** | **89** |
+
++430 experts resident, -935 streamed, -51 ms of `wait copy`, **+23 tok/s**, ids unchanged. This is the first lever found
+that removes transfers instead of racing them, and it compounds with everything else: the profile is a file, not a kernel.
+
+The same idea exists in rustingstrata: `--serve --expert-profile-save` writes what its adaptive tier learns as a profile
+that `--expert-profile` reads back (generate.cpp:964-967), so on the 3070 box it is a setting, not a port.
