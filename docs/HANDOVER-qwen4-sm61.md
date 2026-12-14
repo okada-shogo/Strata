@@ -692,3 +692,24 @@ block an SM) removed a barrier and a shared-memory round-trip:
 
 No change: the kernel is bandwidth-bound at ~65 % of 300 GB/s on 528 MB a layer, and the 32 extra registers a thread cost
 back whatever the occupancy gain was worth. Reverted.
+
+### The two remaining leads, both closed on this card
+
+**Dense decode, third attempt - worse.** `q4k_decode_kernel` restructured to one thread per 256-value block (eight times
+fewer threads, one contiguous 256-byte write instead of eight scattered 32-byte ones): `gdn` 415 / 417 ms against
+413 / 410 for the sub-block version, `gdn out` 146 / 147 against 140. The cost is the byte-at-a-time unpack inside each
+sub-block (32 byte loads a sub-block, unchanged), not the thread granularity, and the wider block made it worse. Reverted.
+
+**GDN recurrence - the fast paths exist but cannot run on sm_61.**
+
+| switch | result |
+|---|---|
+| (default) sequential pipelined kernel | 95 ms |
+| `STRATA_GDN_CHUNKED=1` | 95 ms - that is the AMD/WMMA route (`gdn_rec_wmma`), which CUDA does not take |
+| `STRATA_GDN_CHUNK=1` / `=2` (the CUDA FP32 chunked scan, `gdn_chunk_recurrence`) | `gdn_chunk kkt: invalid argument` - launch fails |
+| `gdn_rec_cols_pipe_fast_kernel` (4-accumulator chain split, measured +6..9 % upstream) | gated on `volta` (`cc >= 70`), unreachable by design |
+
+`gdn_chunk_kkt_kernel` requests `KKT_SMEM_SWIZZLED_BYTES` of dynamic shared memory after `cudaFuncSetAttribute`; sm_61
+rejects it (`invalid argument`), and Pascal's 96 KB dynamic shared-memory ceiling is the reason.
+
+So the recurrence's 95 ms - 1.7 TMAC/s, 38 % of fp32 - is what this card runs, from the one kernel available to it.
