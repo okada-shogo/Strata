@@ -778,3 +778,22 @@ The quant curve above covers prefill; decode is the same shape and one step wors
 
 So IQ1_S is not just the fastest of the three - it is the only quant measured here that satisfies the objective's 50 tok/s
 decode floor. Bigger quants lose on both axes on 8 GiB, for the same reason: fewer experts fit, more stream.
+
+### What the counters actually mean (read the increment, not the label)
+
+`strata generate: ... experts streamed N (M by DMA, host X ms), resident R, on the CPU C (share s)` is printed from
+`generate.cpp:26518` out of `PrefillStats`. The semantics, from the increment sites rather than the names:
+
+| counter | where it is incremented | what it means |
+|---|---|---|
+| `experts_streamed` | prefill.cpp:8041 | one per expert whose blob was `cudaMemcpyAsync`'d host->device (`:8023`) and computed on the GPU |
+| `experts_dma` | prefill.cpp:8025 | the subset copied straight from the page-locked arena rather than through the stager's pinned buffer |
+| `experts_resident` | - | computed from VRAM, no copy |
+| `experts_cpu` | prefill.cpp:8659 | experts the CPU share computed |
+
+So **prefill streams the non-resident experts to the GPU and computes them there**; the CPU share is a separate,
+smaller set (676 of 8,946 in the IQ1_S run). The **decode** path is the other way round - `core/session.cpp`'s CPU
+expert pool computes the misses and the GPU only the hits - which is where "experts not in VRAM run on the CPU" holds.
+
+The mistake this corrects, made repeatedly in this session: reasoning from a log label (`by DMA`, `dequant`,
+`streamed`) instead of reading the increment that produces it.
